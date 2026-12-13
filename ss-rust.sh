@@ -1,275 +1,271 @@
-#!/bin/bash
-# Shadowsocks Rust Installation Script
+#!/usr/bin/env bash
+# ============================================================
+#  Shadowsocks Rust 一键安装脚本（安全加固版）
+#  特性：
+#    - 强制 HTTPS TLS 1.2+ 与官方 .sha256 完整性校验（移除 --no-check-certificate）
+#    - 使用静态 -unknown-linux-musl 二进制，兼容低版本 glibc 及 armv7l
+#    - 通过 /releases/latest 重定向获取版本（不消耗 GitHub API 配额）
+#    - 严禁 dnf/yum update -y 升级全系统；配置文件 chmod 600；输出 SIP002 URI
+# ============================================================
+set -euo pipefail
 
-# 颜色定义
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-PURPLE='\033[0;35m'
-CYAN='\033[0;36m'
-PLAIN='\033[0m'
+GITHUB_REPO="${GITHUB_REPO:-wsuming97/nftnode}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Root权限检查
-check_root() {
-    if [[ $EUID -ne 0 ]]; then
-        echo -e "${RED}错误: 此脚本必须以root用户身份运行!${PLAIN}" 1>&2
-        exit 1
+_load_common() {
+    if [[ -f "${SCRIPT_DIR}/lib/common.sh" ]]; then
+        # shellcheck source=lib/common.sh
+        source "${SCRIPT_DIR}/lib/common.sh"
+        return 0
+    fi
+    local tmp_lib
+    tmp_lib="$(mktemp /tmp/nft-common.XXXXXX.sh)"
+    chmod 600 "$tmp_lib"
+    if curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 \
+        "https://raw.githubusercontent.com/${GITHUB_REPO}/main/lib/common.sh" -o "$tmp_lib" \
+        && bash -n "$tmp_lib"; then
+        # shellcheck source=/dev/null
+        source "$tmp_lib"
+        rm -f -- "$tmp_lib"
+        return 0
+    fi
+    rm -f -- "$tmp_lib"
+    echo "[ERROR] 无法加载 lib/common.sh，请检查网络连接。" >&2
+    exit 1
+}
+_load_common
+
+trap cleanup_temp_dirs EXIT
+
+SS_METHOD="aes-128-gcm"
+SS_PORT=""
+SS_PASSWORD=""
+SERVER_IP=""
+
+ensure_dependencies() {
+    local -a missing=()
+    local cmd
+    for cmd in curl tar xz jq ss; do
+        if ! command_exists "$cmd"; then
+            case "$cmd" in
+                xz)
+                    if [[ "$(detect_pkg_manager || true)" == "apt" ]]; then
+                        missing+=("xz-utils")
+                    else
+                        missing+=("xz")
+                    fi
+                    ;;
+                ss) missing+=("iproute2") ;;
+                *)  missing+=("$cmd") ;;
+            esac
+        fi
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        log_info "安装缺失依赖包: ${missing[*]}"
+        pkg_install "${missing[@]}"
     fi
 }
 
-# 生成随机密码和端口
+pick_free_random_port() {
+    local i candidate
+    for ((i = 0; i < 20; i++)); do
+        candidate="$(shuf -i 10000-65000 -n 1)"
+        if ! check_port_occupied "$candidate" >/dev/null; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    shuf -i 10000-65000 -n 1
+}
+
 generate_credentials() {
-    # 使用更可靠的方式生成UUID
-    if [[ -f /proc/sys/kernel/random/uuid ]]; then
-        SS_PASSWORD=$(cat /proc/sys/kernel/random/uuid)
+    SS_PASSWORD="$(gen_uuid)"
+
+    printf '%b请输入端口号 [1-65535]（回车或等待 15 秒自动选择空闲随机端口）:%b ' "$YELLOW" "$PLAIN"
+    local port_input=""
+    read -r -t 15 port_input || true
+    echo ""
+
+    if [[ -z "$port_input" ]]; then
+        SS_PORT="$(pick_free_random_port)"
+    elif validate_port "$port_input"; then
+        local occupied
+        if occupied="$(check_port_occupied "$port_input")"; then
+            if ! printf '%s\n' "$occupied" | grep -q '"ssserver"'; then
+                log_warn "端口 ${port_input} 已被其他进程占用，自动切换空闲随机端口"
+                SS_PORT="$(pick_free_random_port)"
+            else
+                SS_PORT="$port_input"
+            fi
+        else
+            SS_PORT="$port_input"
+        fi
     else
-        SS_PASSWORD=$(uuidgen 2>/dev/null || date +%s%N | md5sum | cut -d ' ' -f1)
+        log_warn "输入的端口无效，自动选择空闲随机端口"
+        SS_PORT="$(pick_free_random_port)"
     fi
-
-    echo -e "${YELLOW}请输入端口号 [1-65535]${PLAIN}"
-    echo -e "${YELLOW}默认: 随机端口 (15秒后自动选择随机端口)${PLAIN}"
-    read -t 15 -p "> " SS_PORT
-    if [[ -z "$SS_PORT" ]]; then
-        SS_PORT=$(shuf -i 10000-65000 -n 1)
-    elif ! [[ "$SS_PORT" =~ ^[0-9]+$ ]] || [[ "$SS_PORT" -lt 1 ]] || [[ "$SS_PORT" -gt 65535 ]]; then
-        echo -e "${YELLOW}输入的端口无效，使用随机端口${PLAIN}"
-        SS_PORT=$(shuf -i 10000-65000 -n 1)
-    fi
+    log_ok "已选定端口: ${SS_PORT}"
 }
 
-# 获取服务器IP地址
-get_server_ip() {
-    echo -e "${CYAN}正在获取服务器IP地址...${PLAIN}"
-    
-    # 尝试多个IP获取方法以增强可靠性
-    IP=""
-    
-    # 方法1: 使用Cloudflare
-    if [[ -z "$IP" ]]; then
-        IP=$(curl -s -4 --max-time 10 http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | awk -F "[=]" '{print $2}' | tr -d '\n')
-    fi
-    
-    # 方法2: 如果IPv4获取失败，尝试IPv6
-    if [[ -z "$IP" ]]; then
-        IP=$(curl -s -6 --max-time 10 http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | awk -F "[=]" '{print $2}' | tr -d '\n')
-    fi
-    
-    # 方法3: 备用方法
-    if [[ -z "$IP" ]]; then
-        IP=$(curl -s -4 --max-time 10 https://api.ipify.org || curl -s -4 --max-time 10 https://ipinfo.io/ip)
-    fi
-
-    # 最后检查是否成功获取IP
-    if [[ -z "$IP" ]]; then
-        echo -e "${RED}无法获取服务器IP地址，请手动检查网络连接${PLAIN}"
-        IP="<未知IP地址>"
-    fi
-}
-
-# 安装依赖包
-install_dependencies() {
-    echo -e "${CYAN}安装必要的依赖包...${PLAIN}"
-    
-    # 检测包管理器
-    if command -v apt-get &>/dev/null; then
-        apt-get update -q
-        apt-get install -y -q gzip wget curl unzip xz-utils jq
-    elif command -v dnf &>/dev/null; then
-        dnf -q update -y
-        dnf -q install -y gzip wget curl unzip xz jq
-    elif command -v yum &>/dev/null; then
-        yum -q update -y
-        yum -q install -y epel-release
-        yum -q install -y gzip wget curl unzip xz jq
-    else
-        echo -e "${RED}不支持的Linux发行版，请手动安装依赖：gzip wget curl unzip xz-utils/xz jq${PLAIN}"
-        exit 1
-    fi
-    
-    echo -e "${GREEN}依赖包安装完成${PLAIN}"
-}
-
-# 确定系统架构
-detect_architecture() {
-    echo -e "${CYAN}检测系统架构...${PLAIN}"
-    
-    ARCH=""
-    UNAME=$(uname -m)
-    
-    case "$UNAME" in
-        i386|i686)
-            ARCH="i686"
-            ;;
-        x86_64|amd64)
-            ARCH="x86_64"
-            ;;
-        armv7l|armv7)
-            ARCH="arm"
-            ;;
-        armv8|aarch64)
-            ARCH="aarch64"
-            ;;
+resolve_ss_target() {
+    local arch
+    arch="$(detect_arch)"
+    case "$arch" in
+        amd64) printf '%s\n' "x86_64-unknown-linux-musl" ;;
+        arm64) printf '%s\n' "aarch64-unknown-linux-musl" ;;
+        armv7) printf '%s\n' "armv7-unknown-linux-musleabihf" ;;
+        386)   printf '%s\n' "i686-unknown-linux-musl" ;;
         *)
-            echo -e "${RED}不支持的架构: $UNAME${PLAIN}"
-            exit 1
+            log_err "Shadowsocks Rust 不支持当前架构: ${arch}"
+            return 1
             ;;
     esac
-    
-    echo -e "${GREEN}系统架构: $ARCH${PLAIN}"
 }
 
-# 下载并安装Shadowsocks Rust
 install_shadowsocks() {
-    echo -e "${CYAN}下载Shadowsocks Rust...${PLAIN}"
-    
-    # 获取最新版本
-    LATEST_VERSION=$(wget -qO- https://api.github.com/repos/shadowsocks/shadowsocks-rust/releases | 
-                    jq -r '[.[] | select(.prerelease == false) | select(.draft == false) | .tag_name] | .[0]')
-    
-    if [[ -z "$LATEST_VERSION" ]]; then
-        echo -e "${RED}无法获取最新版本信息，请检查网络连接或者GitHub API限制${PLAIN}"
-        exit 1
+    local target
+    target="$(resolve_ss_target)"
+    log_info "检测到目标架构三元组: ${target}"
+
+    local version="${SS_RUST_VERSION:-}"
+    if [[ -z "$version" ]]; then
+        version="$(github_latest_tag "shadowsocks/shadowsocks-rust")" || {
+            log_err "无法获取 Shadowsocks Rust 最新版本，请检查网络或手动设置 SS_RUST_VERSION"
+            exit 1
+        }
     fi
-    
-    echo -e "${GREEN}最新版本: $LATEST_VERSION${PLAIN}"
-    
-    # 下载文件
-    DOWNLOAD_URL="https://github.com/shadowsocks/shadowsocks-rust/releases/download/${LATEST_VERSION}/shadowsocks-${LATEST_VERSION}.${ARCH}-unknown-linux-gnu.tar.xz"
-    echo -e "${CYAN}正在从 $DOWNLOAD_URL 下载...${PLAIN}"
-    
-    wget --no-check-certificate -q --show-progress -N "$DOWNLOAD_URL"
-    
-    if [[ $? -ne 0 || ! -e "shadowsocks-${LATEST_VERSION}.${ARCH}-unknown-linux-gnu.tar.xz" ]]; then
-        echo -e "${RED}下载失败！尝试备用方法...${PLAIN}"
-        curl -L --progress-bar -o "shadowsocks-${LATEST_VERSION}.${ARCH}-unknown-linux-gnu.tar.xz" "$DOWNLOAD_URL"
-        
-        if [[ $? -ne 0 || ! -e "shadowsocks-${LATEST_VERSION}.${ARCH}-unknown-linux-gnu.tar.xz" ]]; then
-            echo -e "${RED}Shadowsocks Rust 下载失败！请检查网络连接或手动下载${PLAIN}"
+    log_ok "Shadowsocks Rust 目标版本: ${version}"
+
+    local tmpdir
+    tmpdir="$(make_temp_dir "ss-rust")"
+    local archive="shadowsocks-${version}.${target}.tar.xz"
+    local base_url="https://github.com/shadowsocks/shadowsocks-rust/releases/download/${version}"
+    local archive_path="${tmpdir}/${archive}"
+    local sha_path="${tmpdir}/${archive}.sha256"
+
+    log_info "下载 ${archive} ..."
+    fetch_url "${base_url}/${archive}" "$archive_path" 300
+
+    # 强制校验官方 .sha256（支持外部传入 SS_RUST_SHA256 覆盖）
+    if [[ -n "${SS_RUST_SHA256:-}" ]]; then
+        verify_sha256 "$archive_path" "$SS_RUST_SHA256"
+    else
+        log_info "下载官方校验文件 ${archive}.sha256 ..."
+        if fetch_url "${base_url}/${archive}.sha256" "$sha_path" 30; then
+            verify_sha256 "$archive_path" "$sha_path"
+        else
+            log_err "无法获取官方 .sha256 校验文件，已中止安装以确保完整性。"
             exit 1
         fi
     fi
-    
-    # 解压文件
-    echo -e "${CYAN}解压文件...${PLAIN}"
-    tar -xf "shadowsocks-${LATEST_VERSION}.${ARCH}-unknown-linux-gnu.tar.xz"
-    
-    if [[ ! -e "ssserver" ]]; then
-        echo -e "${RED}解压失败！${PLAIN}"
+
+    log_info "解压并安装 ssserver ..."
+    tar -xJf "$archive_path" -C "$tmpdir" --no-same-owner ssserver
+    if [[ ! -f "${tmpdir}/ssserver" ]]; then
+        log_err "压缩包中未找到 ssserver 二进制！"
         exit 1
     fi
-    
-    # 安装二进制文件
-    chmod +x ssserver
-    mv -f ssserver /usr/local/bin/
-    
-    # 清理其他文件
-    rm -f "shadowsocks-${LATEST_VERSION}.${ARCH}-unknown-linux-gnu.tar.xz"
-    rm -f sslocal ssmanager ssservice ssurl 2>/dev/null
-    
-    echo -e "${GREEN}Shadowsocks Rust 安装完成！${PLAIN}"
+
+    install -m 755 "${tmpdir}/ssserver" /usr/local/bin/ssserver
+    if ! /usr/local/bin/ssserver --version >/dev/null 2>&1; then
+        log_err "ssserver 二进制自检失败！"
+        exit 1
+    fi
+    log_ok "Shadowsocks Rust 安装完成: $(/usr/local/bin/ssserver --version | head -n 1)"
 }
 
-# 配置Shadowsocks
-configure_shadowsocks() {
-    echo -e "${CYAN}配置Shadowsocks...${PLAIN}"
-    
-    # 创建配置目录
-    mkdir -p /etc/shadowsocks
-    
-    # 创建配置文件
-    cat > /etc/shadowsocks/config.json << EOF
-{
-    "server":"::",
-    "server_port":$SS_PORT,
-    "password":"$SS_PASSWORD",
-    "timeout":600,
-    "mode":"tcp_and_udp",
-    "method":"aes-128-gcm"
+_write_ss_config_locked() {
+    local tmp_cfg="$1"
+    chown root:root "$tmp_cfg"
+    chmod 600 "$tmp_cfg"
+    mv -f "$tmp_cfg" /etc/shadowsocks/config.json
 }
-EOF
-    
-    # 创建systemd服务文件
-    cat > /etc/systemd/system/shadowsocks.service << EOF
+
+configure_shadowsocks() {
+    log_info "写入 Shadowsocks 配置与 systemd 服务..."
+    mkdir -p /etc/shadowsocks
+    chmod 750 /etc/shadowsocks
+
+    local tmp_cfg
+    tmp_cfg="$(mktemp /etc/shadowsocks/.config.json.XXXXXX)"
+    jq -n \
+        --arg server "::" \
+        --argjson port "$SS_PORT" \
+        --arg password "$SS_PASSWORD" \
+        --argjson timeout 600 \
+        --arg mode "tcp_and_udp" \
+        --arg method "$SS_METHOD" \
+        '{
+            server: $server,
+            server_port: $port,
+            password: $password,
+            timeout: $timeout,
+            mode: $mode,
+            method: $method
+        }' > "$tmp_cfg"
+    with_file_lock /etc/shadowsocks/config.json _write_ss_config_locked "$tmp_cfg"
+
+    cat > /etc/systemd/system/shadowsocks.service <<'EOF'
 [Unit]
 Description=Shadowsocks Rust Server
-After=network.target
+After=network.target network-online.target
 
 [Service]
+Type=simple
 ExecStart=/usr/local/bin/ssserver -c /etc/shadowsocks/config.json
 Restart=on-failure
 RestartSec=3s
-LimitNOFILE=65535
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    
-    # 重载、启用和启动服务
-    systemctl daemon-reload
-    systemctl enable shadowsocks.service
-    systemctl restart shadowsocks.service
-    
-    # 清理临时文件
-    rm -f tcp-wss.sh ss-rust.sh 2>/dev/null
-    
-    echo -e "${GREEN}Shadowsocks 配置完成！${PLAIN}"
+
+    if ! systemd_reload_and_start shadowsocks.service 5; then
+        log_err "shadowsocks.service 启动失败，请检查: journalctl -u shadowsocks -n 30 --no-pager"
+        exit 1
+    fi
+    log_ok "Shadowsocks 服务已启动并运行中！"
 }
 
-# 生成客户端配置
-generate_client_info() {
-    echo -e "${CYAN}生成客户端配置信息...${PLAIN}"
-    
-    # 编码为SS URL（IPv6 地址需要方括号包裹）
-    local SS_HOST="$IP"
-    if [[ "$IP" == *":"* ]]; then
-        SS_HOST="[${IP}]"
-    fi
-    SS_LINK=$(echo -n "aes-128-gcm:${SS_PASSWORD}@${SS_HOST}:${SS_PORT}" | base64 -w 0)
-    
-    # 检查服务状态
-    SS_STATUS=$(systemctl is-active shadowsocks.service)
-    if [[ "$SS_STATUS" == "active" ]]; then
-        SERVICE_STATUS="${GREEN}运行中${PLAIN}"
+display_client_info() {
+    SERVER_IP="$(get_public_ip || true)"
+
+    echo ""
+    echo "==========================================="
+    printf '       %bShadowsocks Rust 安装完成%b\n' "$GREEN" "$PLAIN"
+    echo "==========================================="
+    printf '%b服务器地址:%b %s\n' "$YELLOW" "$PLAIN" "${SERVER_IP:-<获取失败，请手工替换>}"
+    printf '%b端口:%b       %s\n' "$YELLOW" "$PLAIN" "$SS_PORT"
+    printf '%b密码:%b       %s\n' "$YELLOW" "$PLAIN" "$SS_PASSWORD"
+    printf '%b加密方式:%b   %s\n' "$YELLOW" "$PLAIN" "$SS_METHOD"
+    printf '%b传输协议:%b   tcp+udp\n' "$YELLOW" "$PLAIN"
+    printf '%b配置文件:%b   /etc/shadowsocks/config.json (chmod 600)\n' "$YELLOW" "$PLAIN"
+    echo "-------------------------------------------"
+
+    if [[ -n "$SERVER_IP" ]]; then
+        local ss_host userinfo_b64 ss_uri
+        ss_host="$(format_host_for_uri "$SERVER_IP")"
+        # 标准 SIP002 URI 格式（与 Web 面板 web/main.go 严格对齐）
+        userinfo_b64="$(printf '%s:%s' "$SS_METHOD" "$SS_PASSWORD" | base64 | tr -d '\n')"
+        ss_uri="ss://${userinfo_b64}@${ss_host}:${SS_PORT}#SS-${SS_PORT}"
+        printf '%bSIP002 连接链接:%b\n\n%s\n\n' "$YELLOW" "$PLAIN" "$ss_uri"
     else
-        SERVICE_STATUS="${RED}未运行${PLAIN}"
+        log_warn "未能自动获取公网 IP，跳过生成连接链接；请手动填入服务器 IP。"
     fi
-    
-    # 显示配置信息
-    clear
-    echo -e "==========================================="
-    echo -e "       ${GREEN}Shadowsocks 安装已经完成${PLAIN}"
-    echo -e "==========================================="
-    echo -e ""
-    echo -e "${CYAN}Shadowsocks 配置参数:${PLAIN}"
-    echo -e "-------------------------------------------"
-    echo -e "${YELLOW}服务器地址:${PLAIN} ${IP}"
-    echo -e "${YELLOW}端口:${PLAIN} ${SS_PORT}"
-    echo -e "${YELLOW}密码:${PLAIN} ${SS_PASSWORD}"
-    echo -e "${YELLOW}加密方式:${PLAIN} aes-128-gcm"
-    echo -e "${YELLOW}传输协议:${PLAIN} tcp+udp"
-    echo -e "-------------------------------------------"
-    echo -e "${YELLOW}服务状态:${PLAIN} ${SERVICE_STATUS}"
-    echo -e ""
-    echo -e "${YELLOW}SS URL:${PLAIN}"
-    echo -e ""
-    echo -e "ss://${SS_LINK}"
-    echo -e ""
-    echo -e "${GREEN}可使用此URL在客户端快速导入配置${PLAIN}"
-    echo -e "==========================================="
+    echo "==========================================="
 }
 
-# 主函数
 main() {
-    check_root
+    require_root
+    ensure_dependencies
     generate_credentials
-    install_dependencies
-    detect_architecture
     install_shadowsocks
     configure_shadowsocks
-    get_server_ip
-    generate_client_info
+    display_client_info
 }
 
-# 执行主函数
-main
+main "$@"

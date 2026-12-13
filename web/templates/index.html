@@ -4,8 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>nftables 转发管理面板</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -763,6 +761,73 @@
             margin-top: 20px;
             justify-content: flex-end;
         }
+        .modal-content {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            width: 500px;
+            max-width: 92vw;
+            max-height: 90vh;
+            overflow-y: auto;
+            box-shadow: var(--shadow-lg);
+        }
+        .modal-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 18px 24px;
+            border-bottom: 1px solid var(--border);
+        }
+        .modal-header h3 {
+            margin: 0;
+            font-size: 16px;
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+        .modal-close {
+            background: none;
+            border: none;
+            font-size: 22px;
+            line-height: 1;
+            color: var(--text-secondary);
+            cursor: pointer;
+            padding: 2px 6px;
+            border-radius: 6px;
+        }
+        .modal-close:hover {
+            background: var(--bg-input);
+            color: var(--text-primary);
+        }
+        .modal-body {
+            padding: 20px 24px;
+        }
+        .modal-footer {
+            display: flex;
+            justify-content: flex-end;
+            gap: 10px;
+            padding: 14px 24px;
+            border-top: 1px solid var(--border);
+            background: var(--bg-input);
+        }
+        .mobile-menu-btn {
+            display: none;
+            background: none;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 6px 8px;
+            color: var(--text-primary);
+            cursor: pointer;
+            align-items: center;
+            justify-content: center;
+        }
+        .sidebar-backdrop {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.35);
+            z-index: 190;
+        }
+        .sidebar-backdrop.show { display: block; }
 
         /* --- TG 配置表单特有样式 --- */
         .tg-form-grid {
@@ -814,7 +879,14 @@
 
         /* --- Responsive --- */
         @media (max-width: 768px) {
-            .sidebar { display: none; }
+            .mobile-menu-btn { display: inline-flex; }
+            .sidebar {
+                transform: translateX(-100%);
+                transition: transform 0.2s ease;
+            }
+            .sidebar.open {
+                transform: translateX(0);
+            }
             .app-main { margin-left: 0; }
             .header { padding: 0 16px; }
             .content-area { padding: 16px; }
@@ -833,7 +905,8 @@
     <!-- ============================================================
          侧边栏导航
          ============================================================ -->
-    <aside class="sidebar">
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+    <aside class="sidebar" id="sidebar">
         <div class="sidebar-logo">
             <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line>
@@ -843,36 +916,36 @@
             <h1>Forward Pro</h1>
         </div>
         <nav class="sidebar-nav">
-            <div class="nav-section">转发管理</div>
+            <div class="nav-section" data-i18n="nav.forward">转发管理</div>
             <button class="nav-item active" data-view="nftables">
                 <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line>
                     <line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line>
                 </svg>
-                nftables 规则
+                <span data-i18n="nav.nftables">nftables 规则</span>
             </button>
             <button class="nav-item" data-view="realm">
                 <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
                 </svg>
-                Realm 规则
+                <span data-i18n="nav.realm">Realm 规则</span>
             </button>
 
-            <div class="nav-section">节点与监控</div>
+            <div class="nav-section" data-i18n="nav.nodesSection">节点与监控</div>
             <button class="nav-item" data-view="nodes">
                 <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect>
                     <line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line>
                 </svg>
-                节点管理
+                <span data-i18n="nav.nodes">节点管理</span>
             </button>
 
-            <div class="nav-section">通知</div>
+            <div class="nav-section" data-i18n="nav.notifySection">通知</div>
             <button class="nav-item" data-view="telegram">
                 <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path>
                 </svg>
-                Telegram 推送
+                <span data-i18n="nav.telegram">Telegram 推送</span>
             </button>
         </nav>
     </aside>
@@ -884,6 +957,11 @@
         <!-- Header -->
         <div class="header">
             <div class="header-left">
+                <button class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Menu">
+                    <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line>
+                    </svg>
+                </button>
                 <span class="page-title" id="pageTitle" data-i18n="header.title">nftables 转发管理</span>
             </div>
             <div class="header-right">
@@ -1277,10 +1355,10 @@
                             <button class="modal-close" id="closeRemoteNodeModal">&times;</button>
                         </div>
                         <div class="modal-body">
-                            <input type="hidden" id="remoteNodeIdx">
+                            <input type="hidden" id="remoteNodeId">
                             <input type="hidden" id="remoteNodeType">
                             <div class="form-group" style="margin-bottom:14px">
-                                <label>协议类型</label>
+                                <label data-i18n="remote.protoType">协议类型</label>
                                 <select id="remoteNodeTypeSelect" style="width:200px">
                                     <option value="xray">Xray Reality (VLESS)</option>
                                     <option value="ss">Shadowsocks</option>
@@ -1293,7 +1371,11 @@
                                     <input type="text" id="remoteXraySNI" placeholder="如: www.microsoft.com">
                                 </div>
                                 <div class="form-group" style="margin-bottom:12px">
-                                    <label>端口</label>
+                                    <label>Dest (目标回落 host:port)</label>
+                                    <input type="text" id="remoteXrayDest" placeholder="如: www.microsoft.com:443 或 [2001:db8::1]:443">
+                                </div>
+                                <div class="form-group" style="margin-bottom:12px">
+                                    <label data-i18n="remote.port">端口</label>
                                     <input type="number" id="remoteXrayPort" placeholder="如: 443" min="1" max="65535">
                                 </div>
                                 <div class="form-group" style="margin-bottom:12px">
@@ -1307,8 +1389,13 @@
                                         <option value="chrome">chrome</option>
                                         <option value="firefox">firefox</option>
                                         <option value="safari">safari</option>
+                                        <option value="ios">ios</option>
+                                        <option value="android">android</option>
                                         <option value="edge">edge</option>
+                                        <option value="360">360</option>
+                                        <option value="qq">qq</option>
                                         <option value="random">random</option>
+                                        <option value="randomized">randomized</option>
                                     </select>
                                 </div>
                                 <div class="form-group" style="margin-bottom:12px">

@@ -13,7 +13,7 @@ cert_file = "./certificate/cert.pem"
 key_file = "./certificate/private.key"
 
 [nftables]
-config_path = "/etc/nftables.conf"
+config_path = "/etc/nftables.d/nft-forward.nft"
 rules_path = "/root/.nft-forward/rules.json"
 
 [realm]
@@ -35,8 +35,13 @@ alert_gfw = false         # GFW 封锁时推送告警
 [metrics]
 # token = ""   # 留空则自动生成，用于被控端暴露 API 的 Bearer Token
 
+[security]
+allow_private_nodes = false  # 如需监控内网/私网 IP 被控端请改为 true
+# trusted_proxies = ["127.0.0.1"]  # 如部署在 Nginx/Caddy 反代之后请填写反代 IP/CIDR
+
 # 主控端填写各被控节点，被控端不需要此段
 # [[nodes]]
+# id    = "node-tokyo"       # 留空则自动生成稳定 UUID
 # name  = "东京中转"
 # url   = "https://1.2.3.4:3456"
 # token = "xxx"

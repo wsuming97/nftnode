@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  ci:
+    name: Required CI Gate
+    uses: ./.github/workflows/ci.yml
+
+  build-and-release:
+    name: Build & Publish Multi-Arch Binaries
+    needs: [ ci ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache-dependency-path: web/go.sum
+
+      - name: Cross-Compile Linux amd64 & arm64
+        working-directory: web
+        run: |
+          mkdir -p ../dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "../dist/nft-panel" .
+            tar -C ../dist -czf "../dist/nft-panel-linux-${arch}.tar.gz" nft-panel
+            rm -f ../dist/nft-panel
+          done
+          cd ../dist
+          sha256sum nft-panel-linux-amd64.tar.gz nft-panel-linux-arm64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Verify Release Package Against nft-forward.sh Installer
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf -- "$WORK"' EXIT
+          source ./lib/common.sh
+          source ./nft-forward.sh
+          verify_sha256 "dist/nft-panel-linux-amd64.tar.gz" "dist/SHA256SUMS"
+          verify_sha256 "dist/nft-panel-linux-arm64.tar.gz" "dist/SHA256SUMS"
+          extract_panel_binary "dist/nft-panel-linux-amd64.tar.gz" "$WORK/nft_panel"
+          test -x "$WORK/nft_panel"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/nft-panel-linux-amd64.tar.gz
+            dist/nft-panel-linux-arm64.tar.gz
+            dist/SHA256SUMS

@@ -1,0 +1,287 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  go-test:
+    name: Go Vet, Race Test, Vulncheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache-dependency-path: web/go.sum
+
+      - name: Go Vet
+        run: go vet ./...
+
+      - name: Go Test (with Race Detector)
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -count=1 -v ./...
+
+      - name: Build Linux amd64 & arm64
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/nft-panel-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/nft-panel-arm64 .
+
+      - name: Vulnerability Check (govulncheck)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+  shell-lint:
+    name: ShellCheck, Syntax & Offline Package Install Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache-dependency-path: web/go.sum
+
+      - name: Bash Syntax Check
+        run: |
+          for f in lib/common.sh *.sh; do
+            echo "Checking syntax: $f"
+            bash -n "$f"
+          done
+
+      - name: ShellCheck
+        run: shellcheck -S warning lib/common.sh *.sh
+
+      - name: Offline Package Build & Install Contract Verification
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf -- "$WORK"' EXIT
+          mkdir -p "$WORK/dist" "$WORK/out"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C web build -trimpath -ldflags="-s -w" -o "$WORK/dist/nft-panel" .
+          tar -C "$WORK/dist" -czf "$WORK/nft-panel-linux-amd64.tar.gz" nft-panel
+          (cd "$WORK" && sha256sum nft-panel-linux-amd64.tar.gz > SHA256SUMS)
+          source ./lib/common.sh
+          source ./nft-forward.sh
+          verify_sha256 "$WORK/nft-panel-linux-amd64.tar.gz" "$WORK/SHA256SUMS"
+          extract_panel_binary "$WORK/nft-panel-linux-amd64.tar.gz" "$WORK/out/nft_panel"
+          test -x "$WORK/out/nft_panel"
+
+  linux-integration:
+    name: Linux NetNS nftables, Cross-Process Flock & Caddy Static Isolation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache-dependency-path: web/go.sum
+
+      - name: Install Linux Integration Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables jq util-linux iproute2 python3
+
+      # Scope note: validates config syntax/load, rule emission, and unrelated table preservation
+      # inside an isolated netns. Does NOT generate live traffic, verify byte counter increments,
+      # or test long-lived connection termination on quota block.
+      - name: Verify nftables Render, NetNS Rule Load & Unrelated Table Preservation (No Live Traffic)
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'sudo ip netns del nft-ci-test 2>/dev/null || true; rm -rf -- "$WORK"' EXIT
+          sudo ip netns add nft-ci-test
+          # Seed unrelated host/Docker table inside isolated netns to ensure nft-forward never flushes it
+          sudo ip netns exec nft-ci-test nft -f - <<'EOF'
+          table inet host_guard {
+              chain input {
+                  type filter hook input priority 0; policy accept;
+              }
+          }
+          EOF
+          cat > "$WORK/rules.json" <<'EOF'
+          [
+            {"id":"r1","local_port":"2222","remote_addr":"198.51.100.1","remote_port":"443","enabled":true,"used_bytes":0,"quota_gb":10,"schema_version":2},
+            {"id":"r2","local_port":"2223","remote_addr":"198.51.100.1","remote_port":"443","enabled":true,"used_bytes":0,"quota_gb":10,"schema_version":2},
+            {"id":"r3","local_port":"2224","remote_addr":"198.51.100.2","remote_port":"443","enabled":false,"disabled_reason":"quota","used_bytes":100,"quota_gb":1,"schema_version":2}
+          ]
+          EOF
+          # Generate nft config using shell contract and verify in isolated netns
+          bash -c '
+            set -euo pipefail
+            source ./lib/common.sh
+            nft() { sudo ip netns exec nft-ci-test nft "$@"; }
+            export -f nft
+            source ./nft-forward.sh
+            # Override ALL path variables AFTER sourcing nft-forward.sh (never touch /root)
+            NFT_DIR="'"$WORK"'"
+            RULES_FILE="'"$WORK"'/rules.json"
+            REALM_RULES_FILE="'"$WORK"'/realm_rules.json"
+            NFT_CONF_DIR="'"$WORK"'/nftables.d"
+            NFT_CONF="$NFT_CONF_DIR/nft-forward.nft"
+            test "$NFT_DIR" = "'"$WORK"'"
+            mkdir -p "$NFT_CONF_DIR"
+            generate_and_apply_nft
+          '
+          check_no_flowtable() {
+            local file="$1"
+            if [[ ! -r "$file" ]] || ! awk '
+              /^[[:space:]]*#/ { next }
+              /(^|[^[:alnum:]_])(flowtable([^[:alnum:]_]|$)|flow[[:space:]]+(add|offload)([^[:alnum:]_]|$))/ {
+                forbidden = 1
+              }
+              END { if (forbidden) exit 1 }
+            ' "$file"; then
+              echo "Forbidden flowtable/flow offload directive detected or unreadable config: $file" >&2
+              return 1
+            fi
+          }
+          check_no_flowtable "$WORK/nftables.d/nft-forward.nft"
+          # Negative test 1: small file with real flowtable declaration must be rejected
+          printf '# comment\ntable inet bad {\n    flowtable f { hook ingress priority 0; }\n}\n' > "$WORK/bad-flowtable.nft"
+          if check_no_flowtable "$WORK/bad-flowtable.nft" 2>/dev/null; then
+            echo "Negative test failed: check_no_flowtable accepted small flowtable declaration" >&2
+            exit 1
+          fi
+          # Negative test 2: >200KB file with flowtable declaration at head must be rejected (no SIGPIPE bypass)
+          {
+            cat "$WORK/bad-flowtable.nft"
+            python3 -c 'print("        tcp dport 1000 accept\n" * 10000)'
+          } > "$WORK/large-bad-flowtable.nft"
+          if check_no_flowtable "$WORK/large-bad-flowtable.nft" 2>/dev/null; then
+            echo "Negative test failed: check_no_flowtable accepted large flowtable declaration" >&2
+            exit 1
+          fi
+          # Negative test 3: missing/unreadable config file must fail-closed
+          if check_no_flowtable "$WORK/nonexistent.nft" 2>/dev/null; then
+            echo "Negative test failed: check_no_flowtable accepted missing file" >&2
+            exit 1
+          fi
+          sudo ip netns exec nft-ci-test nft list table inet host_guard >/dev/null
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -q 'ct mark 0x000108ae counter'
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -q 'ct mark 0x000108af counter'
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -q 'ct mark 0x000108b0 drop'
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward postrouting | grep -q '0x00010000'
+
+      - name: Verify Cross-Process Flock Between Precompiled Go Store and Shell lib/common.sh
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf -- "$WORK"' EXIT
+          TARGET="$WORK/shared.json"
+          LOG="$WORK/flock.log"
+          SHELL_LOCKED="$WORK/shell.locked"
+          GO_READY="$WORK/go.ready"
+
+          # Precompile Go test binary so compilation latency never races with shell lock duration
+          go -C web test -c -o "$WORK/store.test" ./internal/store
+
+          (
+            source ./lib/common.sh
+            hold() {
+              echo "shell-enter" >> "$LOG"
+              touch "$SHELL_LOCKED"
+              # Wait until precompiled Go child signals it is about to block on WithFileLock
+              for _ in $(seq 1 100); do
+                [[ -f "$GO_READY" ]] && break
+                sleep 0.05
+              done
+              test -f "$GO_READY"
+              sleep 0.3
+              echo "shell-exit" >> "$LOG"
+            }
+            with_file_lock "$TARGET" hold
+          ) &
+          SHELL_PID=$!
+
+          for _ in $(seq 1 100); do
+            [[ -f "$SHELL_LOCKED" ]] && break
+            sleep 0.05
+          done
+          test -f "$SHELL_LOCKED"
+
+          NFT_TEST_LOCK_TARGET="$TARGET" NFT_TEST_READY_FILE="$GO_READY" NFT_TEST_LOG_FILE="$LOG" \
+            "$WORK/store.test" -test.run '^TestHelperFileLockChild$'
+          wait "$SHELL_PID"
+          sed -E 's/:[0-9]+$//' "$LOG" | tr '\n' ',' | grep -qx 'shell-enter,shell-exit,child-enter,child-exit,'
+
+      - name: Verify replace_ip.py End-to-End Against SQLite Fixture
+        run: |
+          python3 - <<'PY'
+          import os, sqlite3, subprocess, tempfile
+          with tempfile.TemporaryDirectory() as d:
+              db = os.path.join(d, "guiNDB.db")
+              conn = sqlite3.connect(db)
+              conn.execute("CREATE TABLE ProfileItem (id TEXT PRIMARY KEY, address TEXT, configVersion INTEGER)")
+              conn.execute('INSERT INTO ProfileItem VALUES ("1", "1.2.3.4", 1), ("2", "1.2.3.45", 1)')
+              conn.commit()
+              conn.close()
+              env = os.environ.copy()
+              env.update({"NFT_DB_FILE": db, "NFT_OLD_IP": "1.2.3.4", "NFT_NEW_IP": "198.51.100.10"})
+              subprocess.run(["python3", "replace_ip.py"], env=env, check=True)
+              conn = sqlite3.connect(db)
+              assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+              rows = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT id, address, configVersion FROM ProfileItem").fetchall()}
+              assert rows == {"1": ("198.51.100.10", 2), "2": ("1.2.3.45", 1)}, rows
+              conn.close()
+          PY
+
+      # Scope note: tests an inline Caddyfile pattern for root * decoy isolation plus static checks
+      # on https.sh; does NOT execute full https.sh or verify systemd service startup.
+      - name: Verify Caddy Decoy Root Directive Pattern & https.sh Static Guard (Not Full systemd Deploy)
+        run: |
+          set -euo pipefail
+          grep -q 'User=caddy' https.sh
+          grep -q 'WorkingDirectory=/var/lib/caddy' https.sh
+          grep -q 'root \* /var/www/caddy-decoy' https.sh
+          WORK="$(mktemp -d)"
+          trap 'rm -rf -- "$WORK"' EXIT
+          mkdir -p "$WORK/decoy"
+          echo "<h1>Service Online</h1>" > "$WORK/decoy/index.html"
+          curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com%2Fcaddyserver%2Fforwardproxy%40caddy2" -o "$WORK/caddy"
+          chmod +x "$WORK/caddy"
+          cat > "$WORK/Caddyfile" <<EOF
+          {
+            admin off
+            auto_https off
+            order forward_proxy before file_server
+          }
+          :18080 {
+            forward_proxy {
+              basic_auth testuser testpass123
+              hide_ip
+              hide_via
+              probe_resistance
+            }
+            root * $WORK/decoy
+            file_server
+          }
+          EOF
+          "$WORK/caddy" validate --config "$WORK/Caddyfile"
+          "$WORK/caddy" run --config "$WORK/Caddyfile" &
+          CPID=$!
+          trap 'kill "$CPID" 2>/dev/null || true; rm -rf -- "$WORK"' EXIT
+          sleep 1
+          code_root="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)"
+          code_passwd="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/etc/passwd)"
+          test "$code_root" = "200"
+          test "$code_passwd" = "404" -o "$code_passwd" = "403"
