@@ -24,7 +24,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version: '1.26'
           cache-dependency-path: web/go.sum
 
       - name: Go Vet
@@ -55,7 +55,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version: '1.26'
           cache-dependency-path: web/go.sum
 
       - name: Bash Syntax Check
@@ -93,7 +93,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version: '1.26'
           cache-dependency-path: web/go.sum
 
       - name: Install Linux Integration Tools
@@ -111,7 +111,13 @@ jobs:
           trap 'sudo ip netns del nft-ci-test 2>/dev/null || true; rm -rf -- "$WORK"' EXIT
           sudo ip netns add nft-ci-test
           # Seed unrelated host/Docker table inside isolated netns to ensure nft-forward never flushes it
-          sudo ip netns exec nft-ci-test nft 'table inet host_guard { chain input { type filter hook input priority 0; policy accept; } }'
+          sudo ip netns exec nft-ci-test nft -f - <<'EOF'
+          table inet host_guard {
+              chain input {
+                  type filter hook input priority 0; policy accept;
+              }
+          }
+          EOF
           cat > "$WORK/rules.json" <<'EOF'
           [
             {"id":"r1","local_port":"2222","remote_addr":"198.51.100.1","remote_port":"443","enabled":true,"used_bytes":0,"quota_gb":10,"schema_version":2},
