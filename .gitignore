@@ -2,12 +2,15 @@
 *.exe
 *.out
 web/nft_panel
+web/nft-panel
+web/nft-panel*
 web/web
 
 # Release archives (distribute via GitHub Releases, not in repo)
 web/*.tar.gz
 *.tar.gz
 /nft-panel-linux-*.tar.gz
+SHA256SUMS
 
 # Go caches (created when GOCACHE/GOMODCACHE point into project dir)
 .gocache/
@@ -16,9 +19,11 @@ web/*.tar.gz
 # Go test cache
 *.test
 
-# Runtime/config files (generated on first run, contain secrets)
+# Runtime/config/backup files (generated on first run, contain secrets)
 web/config.toml
 !web/config.toml.example
+*.bak
+*.bak.*
 
 # nftables rules data (server-side runtime data)
 /root/.nft-forward/
@@ -28,3 +33,7 @@ web/config.toml
 Thumbs.db
 .vscode/
 .idea/
+
+# Python bytecode
+__pycache__/
+*.pyc
