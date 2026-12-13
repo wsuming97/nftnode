@@ -24,7 +24,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.26.12'
           cache-dependency-path: web/go.sum
 
       - name: Go Vet
@@ -55,7 +55,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.26.12'
           cache-dependency-path: web/go.sum
 
       - name: Bash Syntax Check
@@ -93,7 +93,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.26.12'
           cache-dependency-path: web/go.sum
 
       - name: Install Linux Integration Tools
@@ -257,7 +257,7 @@ jobs:
           trap 'rm -rf -- "$WORK"' EXIT
           mkdir -p "$WORK/decoy"
           echo "<h1>Service Online</h1>" > "$WORK/decoy/index.html"
-          curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com%2Fcaddyserver%2Fforwardproxy%40caddy2%3Dgithub.com%2Fklzgrad%2Fforwardproxy%40naive" -o "$WORK/caddy"
+          curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com%2Fcaddyserver%2Fforwardproxy%40caddy2" -o "$WORK/caddy"
           chmod +x "$WORK/caddy"
           cat > "$WORK/Caddyfile" <<EOF
           {

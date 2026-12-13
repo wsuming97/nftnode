@@ -97,7 +97,7 @@ install_caddy_binary() {
     local bin_tmp="${tmpdir}/caddy"
 
     # 允许通过环境变量指定钉死版本的镜像 URL 与 SHA256；默认从 Caddy 官方构建服务下载含 forwardproxy 插件的二进制
-    local download_url="${CADDY_BIN_URL:-https://caddyserver.com/api/download?os=linux&arch=${arch}&p=github.com%2Fcaddyserver%2Fforwardproxy%40caddy2%3Dgithub.com%2Fklzgrad%2Fforwardproxy%40naive}"
+    local download_url="${CADDY_BIN_URL:-https://caddyserver.com/api/download?os=linux&arch=${arch}&p=github.com%2Fcaddyserver%2Fforwardproxy%40caddy2}"
     log_info "正在下载官方 Caddy (${arch}, 含 forwardproxy 模块)..."
     fetch_url "$download_url" "$bin_tmp" 300
 
