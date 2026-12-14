@@ -6,7 +6,7 @@
 set -euo pipefail
 
 sh_ver="2.0.0"
-panel_ver="v1.5"
+panel_ver="v2.0.0"
 GITHUB_REPO="${GITHUB_REPO:-wsuming97/nftnode}"
 
 SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
