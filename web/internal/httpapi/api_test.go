@@ -24,6 +24,8 @@ import (
 	"nftables-forward/web/internal/notify"
 	"nftables-forward/web/internal/realm"
 	"nftables-forward/web/internal/store"
+	"nftables-forward/web/internal/sysstat"
+	"nftables-forward/web/internal/traffic"
 )
 
 type noopRunner struct{}
@@ -64,6 +66,10 @@ func newTestServer(t *testing.T, httpsEnabled bool) (*gin.Engine, *Server, strin
 	runner := noopRunner{}
 	nftMgr := nft.NewManager(cfg.Nftables.ConfigPath, cfg.Nftables.RulesPath, runner, nil)
 	_ = nftMgr.Load()
+	trafficStore := traffic.NewHourlyStore(filepath.Join(dir, "traffic_hourly.json"))
+	nftMgr.SetTrafficDeltaHook(func(now time.Time, perRule map[string]uint64) {
+		_ = trafficStore.RecordDeltas(now, perRule)
+	})
 	realmMgr := realm.NewManager(cfg.Realm.ConfigPath, cfg.Realm.RulesPath, runner)
 	_ = realmMgr.Load()
 
@@ -78,6 +84,9 @@ func newTestServer(t *testing.T, httpsEnabled bool) (*gin.Engine, *Server, strin
 		Applier:        applier,
 		TG:             notify.NewTelegram(cfgMgr.TelegramSnapshot, nil),
 		GFW:            monitor.NewGFWDetector(nil),
+		Traffic:        trafficStore,
+		SysStat:        sysstat.NewCollector(),
+		Version:        "v-test",
 		PublicIP:       node.NewPublicIPCache(time.Minute),
 		Runner:         runner,
 		XrayConfigPath: filepath.Join(dir, "xray.json"),
@@ -406,5 +415,152 @@ func TestHandleNodeUpdateXrayDoesNotOverwriteConcurrentExternalUpdate(t *testing
 	sids := ib["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)["shortIds"].([]any)
 	if len(sids) != 1 || sids[0] != "beef" {
 		t.Fatalf("concurrent external update lost! expected shortIds=[\"beef\"], got %v", sids)
+	}
+}
+
+func TestRuleEnabledHourlyTrafficSystemStatsAndGroupAPI(t *testing.T) {
+	r, srv, dir := newTestServer(t, false)
+
+	// 1. New endpoints must require session auth (401 JSON).
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/traffic/hourly"},
+		{http.MethodGet, "/api/system/stats"},
+		{http.MethodPut, "/api/rules/nonexistent/enabled"},
+	} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s without auth: got %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	sess, csrf := loginAndGetCookies(t, r, "AdminPass123")
+	authedReq := func(method, path, body string, withCSRF bool) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		var reader *strings.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		} else {
+			reader = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.Header.Set("Content-Type", "application/json")
+		if withCSRF {
+			req.Header.Set("Cookie", sess+"; "+auth.CSRFCookieName+"="+csrf)
+			req.Header.Set(auth.CSRFHeaderName, csrf)
+		} else {
+			req.Header.Set("Cookie", sess+"; "+auth.CSRFCookieName+"="+csrf)
+		}
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 2. PUT /api/rules/:id/enabled requires CSRF token.
+	if rec := authedReq(http.MethodPut, "/api/rules/abc/enabled", `{"enabled":false}`, false); rec.Code != http.StatusForbidden {
+		t.Fatalf("PUT /enabled without CSRF: got %d, want 403", rec.Code)
+	}
+
+	// 3. Create rule with group; invalid group returns 400.
+	if rec := authedReq(http.MethodPost, "/api/rules", `{"local_port":"5001","remote_addr":"1.2.3.4","remote_port":"443","group":"bad<tag>"}`, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid group: got %d, want 400", rec.Code)
+	}
+	recAdd := authedReq(http.MethodPost, "/api/rules", `{"local_port":"5001","remote_addr":"1.2.3.4","remote_port":"443","group":"香港中转","quota_gb":1}`, true)
+	if recAdd.Code != http.StatusCreated {
+		t.Fatalf("add rule failed: %d %s", recAdd.Code, recAdd.Body.String())
+	}
+	var created nft.ForwardRule
+	if err := json.Unmarshal(recAdd.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Group != "香港中转" || !created.Enabled || created.DisabledReason != "" {
+		t.Fatalf("unexpected created rule: %+v", created)
+	}
+
+	// 4. PUT /api/rules/:id/enabled validation, 404, pause, resume, 409 quota conflict.
+	if rec := authedReq(http.MethodPut, "/api/rules/"+created.ID+"/enabled", `{}`, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing enabled field: got %d, want 400", rec.Code)
+	}
+	if rec := authedReq(http.MethodPut, "/api/rules/does-not-exist/enabled", `{"enabled":false}`, true); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown rule id: got %d, want 404", rec.Code)
+	}
+	recPause := authedReq(http.MethodPut, "/api/rules/"+created.ID+"/enabled", `{"enabled":false}`, true)
+	if recPause.Code != http.StatusOK {
+		t.Fatalf("pause failed: %d %s", recPause.Code, recPause.Body.String())
+	}
+	var toggleResp struct {
+		Rule nft.ForwardRule `json:"rule"`
+	}
+	_ = json.Unmarshal(recPause.Body.Bytes(), &toggleResp)
+	if toggleResp.Rule.Enabled || toggleResp.Rule.DisabledReason != "manual" {
+		t.Fatalf("expected paused manual rule, got %+v", toggleResp.Rule)
+	}
+
+	recResume := authedReq(http.MethodPut, "/api/rules/"+created.ID+"/enabled", `{"enabled":true}`, true)
+	if recResume.Code != http.StatusOK {
+		t.Fatalf("resume failed: %d %s", recResume.Code, recResume.Body.String())
+	}
+
+	// Trigger directional traffic & quota overflow via ReconcileCycleDirectional.
+	srv.NftMgr.ReconcileCycleDirectional(context.Background(), map[string]nft.RuleCounter{
+		"5001": {Total: 2 * 1024 * 1024 * 1024, Up: 500 * 1024 * 1024, Down: 1548 * 1024 * 1024, HasDir: true},
+	}, nil, false)
+
+	// Enabling over-quota rule must return 409 Conflict.
+	if rec := authedReq(http.MethodPut, "/api/rules/"+created.ID+"/enabled", `{"enabled":true}`, true); rec.Code != http.StatusConflict {
+		t.Fatalf("enabling over-quota rule: got %d %s, want 409", rec.Code, rec.Body.String())
+	}
+
+	// GET /api/rules must expose enabled, disabled_reason, group, bytes_up, bytes_down.
+	recList := authedReq(http.MethodGet, "/api/rules", "", false)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("GET /api/rules: %d", recList.Code)
+	}
+	var listBody map[string]any
+	_ = json.Unmarshal(recList.Body.Bytes(), &listBody)
+	rulesArr := listBody["rules"].([]any)
+	r0 := rulesArr[0].(map[string]any)
+	for _, field := range []string{"enabled", "disabled_reason", "group", "bytes_up", "bytes_down", "used_bytes"} {
+		if _, ok := r0[field]; !ok {
+			t.Errorf("GET /api/rules missing field %q in %v", field, r0)
+		}
+	}
+	if r0["disabled_reason"] != "quota" {
+		t.Errorf("expected disabled_reason=quota, got %v", r0["disabled_reason"])
+	}
+
+	// 5. GET /api/traffic/hourly returns 24 hours + peak + total_bytes and persists traffic_hourly.json.
+	recHourly := authedReq(http.MethodGet, "/api/traffic/hourly", "", false)
+	if recHourly.Code != http.StatusOK {
+		t.Fatalf("GET /api/traffic/hourly: %d %s", recHourly.Code, recHourly.Body.String())
+	}
+	var hourly traffic.HourlyResponse
+	if err := json.Unmarshal(recHourly.Body.Bytes(), &hourly); err != nil {
+		t.Fatal(err)
+	}
+	if len(hourly.Hours) != 24 {
+		t.Fatalf("expected 24 hourly buckets, got %d", len(hourly.Hours))
+	}
+	wantBytes := uint64(500*1024*1024 + 1548*1024*1024)
+	if hourly.TotalBytes != wantBytes || hourly.Peak.Bytes != wantBytes {
+		t.Fatalf("unexpected hourly totals: total=%d peak=%+v want=%d", hourly.TotalBytes, hourly.Peak, wantBytes)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "traffic_hourly.json")); err != nil {
+		t.Fatalf("traffic_hourly.json was not persisted: %v", err)
+	}
+
+	// 6. GET /api/system/stats returns valid structure & version & nftables status.
+	recStats := authedReq(http.MethodGet, "/api/system/stats", "", false)
+	if recStats.Code != http.StatusOK {
+		t.Fatalf("GET /api/system/stats: %d %s", recStats.Code, recStats.Body.String())
+	}
+	var st sysstat.SystemStats
+	if err := json.Unmarshal(recStats.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Version != "v-test" || st.OS == "" || st.Nftables.Status != "运行中" || !st.Nftables.Running {
+		t.Fatalf("unexpected system stats: %+v", st)
 	}
 }

@@ -22,6 +22,8 @@ import (
 	"nftables-forward/web/internal/node"
 	"nftables-forward/web/internal/notify"
 	"nftables-forward/web/internal/realm"
+	"nftables-forward/web/internal/sysstat"
+	"nftables-forward/web/internal/traffic"
 )
 
 type Server struct {
@@ -32,6 +34,9 @@ type Server struct {
 	Applier     *node.RemoteConfigApplier
 	TG          *notify.Telegram
 	GFW         *monitor.GFWDetector
+	Traffic     *traffic.HourlyStore
+	SysStat     *sysstat.Collector
+	Version     string
 	PublicIP    *node.PublicIPCache
 	Runner      nft.CommandRunner
 	LoginRL     *auth.RateLimiter
@@ -70,6 +75,12 @@ func (s *Server) initDefaults() {
 	}
 	if s.XrayBinPath == "" {
 		s.XrayBinPath = "/usr/local/bin/xray"
+	}
+	if s.SysStat == nil {
+		s.SysStat = sysstat.NewCollector()
+	}
+	if s.Version == "" {
+		s.Version = "dev"
 	}
 }
 
@@ -155,6 +166,11 @@ func (s *Server) BuildRouter() (*gin.Engine, error) {
 		web.DELETE("/api/rules/:id", s.handleDeleteRule)
 		web.POST("/api/rules/:id/reset", s.handleResetRule)
 		web.PUT("/api/rules/:id/quota", s.handleUpdateQuota)
+		web.PUT("/api/rules/:id/enabled", s.handleSetRuleEnabled)
+
+		// Hourly traffic history & local system stats
+		web.GET("/api/traffic/hourly", s.handleTrafficHourly)
+		web.GET("/api/system/stats", s.handleSystemStats)
 
 		// nftables service control
 		web.POST("/api/service/start", s.handleServiceStart)
@@ -341,6 +357,7 @@ func (s *Server) handleServiceStart(c *gin.Context) {
 }
 
 func (s *Server) handleServiceStop(c *gin.Context) {
+	_ = s.NftMgr.FlushCounters(c.Request.Context())
 	cctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 	if _, err := s.Runner.CombinedOutput(cctx, "nft", "delete", "table", "inet", "nft_forward"); err != nil {
@@ -350,6 +367,7 @@ func (s *Server) handleServiceStop(c *gin.Context) {
 			return
 		}
 	}
+	s.NftMgr.ClearCounterSnap()
 	s.invalidateStatusCache()
 	c.JSON(http.StatusOK, gin.H{"message": "nftables 已停止"})
 }

@@ -153,6 +153,37 @@ func (s *Server) handleUpdateQuota(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "配额已更新"})
 }
 
+func (s *Server) handleSetRuleEnabled(c *gin.Context) {
+	id := c.Param("id")
+	var input struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil || input.Enabled == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效输入，缺少 enabled 参数"})
+		return
+	}
+	rule, err := s.NftMgr.SetRuleEnabled(c.Request.Context(), id, *input.Enabled)
+	if err != nil {
+		switch {
+		case errors.Is(err, nft.ErrRuleNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		case errors.Is(err, nft.ErrQuotaExceeded):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		}
+		return
+	}
+	msg := "规则已暂停"
+	if rule.Enabled {
+		msg = "规则已启用"
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"message": msg,
+		"rule":    rule,
+	})
+}
+
 func isValidationErr(err error) bool {
 	if err == nil {
 		return false

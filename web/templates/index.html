@@ -2,1575 +2,965 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>nftables 转发管理面板</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-
-        :root {
-            --bg-primary: #f0f2f5;
-            --bg-secondary: #ffffff;
-            --bg-card: #ffffff;
-            --bg-input: #f5f7fa;
-            --border: rgba(0,0,0,0.06);
-            --border-hover: rgba(0,0,0,0.12);
-            --text-primary: #111827;
-            --text-secondary: #6b7280;
-            --text-muted: #9ca3af;
-            --accent: #4f46e5;
-            --accent-light: #eef2ff;
-            --accent-hover: #4338ca;
-            --success: #10b981;
-            --success-light: #ecfdf5;
-            --danger: #ef4444;
-            --danger-light: #fef2f2;
-            --warning: #f59e0b;
-            --warning-light: #fffbeb;
-            --radius: 12px;
-            --shadow-sm: 0 1px 2px rgba(0,0,0,0.05);
-            --shadow: 0 1px 3px rgba(0,0,0,0.08), 0 1px 2px rgba(0,0,0,0.04);
-            --shadow-md: 0 4px 6px -1px rgba(0,0,0,0.07), 0 2px 4px -2px rgba(0,0,0,0.05);
-            --shadow-lg: 0 10px 15px -3px rgba(0,0,0,0.08), 0 4px 6px -4px rgba(0,0,0,0.04);
-            /* 侧边栏尺寸 */
-            --sidebar-width: 240px;
-            --header-height: 56px;
-        }
-
-        body {
-            font-family: 'Inter', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-            background: var(--bg-primary);
-            color: var(--text-primary);
-            min-height: 100vh;
-        }
-
-        /* --- SVG Icon Base --- */
-        .icon-svg {
-            width: 18px;
-            height: 18px;
-            flex-shrink: 0;
-        }
-        .icon-svg-sm {
-            width: 15px;
-            height: 15px;
-        }
-
-        /* ============================================================
-         *  侧边栏布局系统
-         * ============================================================ */
-
-        /* 整体布局容器 */
-        .app-layout {
-            display: flex;
-            min-height: 100vh;
-        }
-
-        /* --- 侧边栏 --- */
-        .sidebar {
-            width: var(--sidebar-width);
-            background: var(--bg-secondary);
-            border-right: 1px solid var(--border);
-            display: flex;
-            flex-direction: column;
-            position: fixed;
-            top: 0;
-            left: 0;
-            bottom: 0;
-            z-index: 200;
-            box-shadow: var(--shadow-sm);
-            transition: width 0.2s ease;
-        }
-
-        .sidebar-logo {
-            height: var(--header-height);
-            display: flex;
-            align-items: center;
-            padding: 0 20px;
-            border-bottom: 1px solid var(--border);
-            gap: 10px;
-            flex-shrink: 0;
-        }
-        .sidebar-logo h1 {
-            font-size: 15px;
-            font-weight: 700;
-            color: var(--text-primary);
-            white-space: nowrap;
-        }
-        .sidebar-logo .icon-svg {
-            color: var(--accent);
-        }
-
-        .sidebar-nav {
-            flex: 1;
-            padding: 12px 8px;
-            overflow-y: auto;
-        }
-
-        .sidebar-nav .nav-item {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            padding: 10px 14px;
-            border-radius: 8px;
-            cursor: pointer;
-            transition: all 0.15s;
-            color: var(--text-secondary);
-            font-size: 14px;
-            font-weight: 500;
-            margin-bottom: 2px;
-            border: none;
-            background: none;
-            width: 100%;
-            text-align: left;
-            font-family: inherit;
-        }
-        .sidebar-nav .nav-item:hover {
-            background: var(--bg-input);
-            color: var(--text-primary);
-        }
-        .sidebar-nav .nav-item.active {
-            background: var(--accent-light);
-            color: var(--accent);
-        }
-        .sidebar-nav .nav-item .icon-svg {
-            flex-shrink: 0;
-        }
-
-        .sidebar-nav .nav-section {
-            font-size: 11px;
-            font-weight: 600;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-            color: var(--text-muted);
-            padding: 16px 14px 6px;
-        }
-
-        /* --- 主内容区域 --- */
-        .app-main {
-            flex: 1;
-            margin-left: var(--sidebar-width);
-            display: flex;
-            flex-direction: column;
-            min-height: 100vh;
-        }
-
-        /* --- 顶部 Header --- */
-        .header {
-            background: var(--bg-secondary);
-            border-bottom: 1px solid var(--border);
-            padding: 0 24px;
-            height: var(--header-height);
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            position: sticky;
-            top: 0;
-            z-index: 100;
-            box-shadow: var(--shadow-sm);
-        }
-        .header-left {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-        }
-        .header-left .page-title {
-            font-size: 15px;
-            font-weight: 600;
-            color: var(--text-primary);
-        }
-        .header-right {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-        }
-        .status-badge {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            padding: 5px 14px;
-            border-radius: 20px;
-            font-size: 13px;
-            font-weight: 500;
-        }
-        .status-badge.running {
-            background: var(--success-light);
-            color: var(--success);
-            border: 1px solid rgba(16,185,129,0.2);
-        }
-        .status-badge.stopped {
-            background: var(--danger-light);
-            color: var(--danger);
-            border: 1px solid rgba(239,68,68,0.15);
-        }
-        .status-dot {
-            width: 7px; height: 7px; border-radius: 50%;
-        }
-        .status-badge.running .status-dot { background: var(--success); box-shadow: 0 0 6px var(--success); }
-        .status-badge.stopped .status-dot { background: var(--danger); }
-
-        /* --- 内容区 --- */
-        .content-area {
-            flex: 1;
-            padding: 24px;
-        }
-
-        /* --- 视图切换：只显示当前活跃视图 --- */
-        .view-panel { display: none; }
-        .view-panel.active { display: block; }
-
-        /* ============================================================
-         *  以下为原版样式（100% 保留）
-         * ============================================================ */
-
-        /* --- Buttons --- */
-        .btn {
-            padding: 8px 16px;
-            border: none;
-            border-radius: 8px;
-            font-size: 13px;
-            font-weight: 500;
-            cursor: pointer;
-            transition: all 0.2s;
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            font-family: inherit;
-        }
-        .btn:hover { transform: translateY(-1px); }
-        .btn:active { transform: translateY(0); }
-        .btn-primary { background: var(--accent); color: #fff; }
-        .btn-primary:hover { background: var(--accent-hover); box-shadow: 0 4px 12px rgba(79,70,229,0.25); }
-        .btn-success { background: var(--success); color: #fff; }
-        .btn-success:hover { box-shadow: 0 4px 12px rgba(16,185,129,0.25); }
-        .btn-danger { background: var(--danger); color: #fff; }
-        .btn-danger:hover { box-shadow: 0 4px 12px rgba(239,68,68,0.25); }
-        .btn-warning { background: var(--warning); color: #fff; }
-        .btn-warning:hover { box-shadow: 0 4px 12px rgba(245,158,11,0.25); }
-        .btn-outline {
-            background: var(--bg-secondary);
-            border: 1px solid var(--border);
-            color: var(--text-secondary);
-        }
-        .btn-outline:hover {
-            border-color: var(--accent);
-            color: var(--accent);
-            background: var(--accent-light);
-        }
-        .btn-ghost {
-            background: transparent;
-            color: var(--text-secondary);
-            padding: 6px 10px;
-        }
-        .btn-ghost:hover {
-            background: var(--bg-input);
-            color: var(--text-primary);
-        }
-        .btn-sm { padding: 5px 12px; font-size: 12px; }
-
-        /* --- Service Controls --- */
-        .service-controls {
-            display: flex;
-            gap: 8px;
-            margin-bottom: 20px;
-            flex-wrap: wrap;
-        }
-
-        /* --- Card --- */
-        .card {
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            margin-bottom: 20px;
-            box-shadow: var(--shadow);
-            overflow: hidden;
-        }
-        .card-header {
-            padding: 16px 20px;
-            border-bottom: 1px solid var(--border);
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-        }
-        .card-header h2 {
-            font-size: 15px;
-            font-weight: 600;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            color: var(--text-primary);
-        }
-        .card-header h2 .icon-svg { color: var(--accent); }
-        .card-body { padding: 20px; }
-
-        /* --- Table --- */
-        .table-wrapper { overflow-x: auto; }
-        table {
-            width: 100%;
-            border-collapse: collapse;
-        }
-        thead th {
-            text-align: left;
-            padding: 10px 16px;
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--text-secondary);
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-            border-bottom: 1px solid var(--border);
-            background: var(--bg-input);
-            white-space: nowrap;
-        }
-        tbody td {
-            padding: 12px 16px;
-            font-size: 14px;
-            border-bottom: 1px solid var(--border);
-            white-space: nowrap;
-            color: var(--text-primary);
-        }
-        tbody tr { transition: background 0.15s; }
-        tbody tr:hover { background: var(--accent-light); }
-        tbody tr:last-child td { border-bottom: none; }
-        .empty-row td {
-            text-align: center;
-            color: var(--text-muted);
-            padding: 40px 16px;
-        }
-
-        /* --- Pagination --- */
-        .pagination {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding: 12px 20px;
-            border-top: 1px solid var(--border);
-            font-size: 13px;
-            color: var(--text-secondary);
-        }
-        .pagination-controls {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-        .pagination select {
-            background: var(--bg-input);
-            border: 1px solid var(--border);
-            border-radius: 6px;
-            color: var(--text-primary);
-            padding: 4px 8px;
-            font-size: 13px;
-            font-family: inherit;
-        }
-
-        /* --- Form --- */
-        .form-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-            gap: 14px;
-            align-items: end;
-        }
-        .form-group label {
-            display: block;
-            font-size: 12px;
-            color: var(--text-secondary);
-            margin-bottom: 6px;
-            font-weight: 500;
-        }
-        .form-group input, .form-group textarea, .form-group select {
-            width: 100%;
-            padding: 10px 14px;
-            background: var(--bg-input);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            color: var(--text-primary);
-            font-size: 14px;
-            font-family: inherit;
-            outline: none;
-            transition: all 0.2s;
-        }
-        .form-group input:focus, .form-group textarea:focus, .form-group select:focus {
-            border-color: var(--accent);
-            box-shadow: 0 0 0 3px rgba(79,70,229,0.1);
-        }
-        .form-group input::placeholder, .form-group textarea::placeholder {
-            color: var(--text-muted);
-        }
-        .form-group textarea {
-            resize: vertical;
-            min-height: 80px;
-            font-family: 'Consolas', 'Monaco', monospace;
-            font-size: 13px;
-        }
-        .form-hint {
-            font-size: 12px;
-            color: var(--text-secondary);
-            margin-top: 8px;
-            line-height: 1.5;
-        }
-        .form-hint code {
-            background: var(--bg-input);
-            padding: 2px 6px;
-            border-radius: 4px;
-            font-size: 12px;
-        }
-
-        /* --- Toast --- */
-        .toast {
-            position: fixed;
-            bottom: 24px;
-            right: 24px;
-            padding: 12px 20px;
-            border-radius: 10px;
-            font-size: 14px;
-            z-index: 1000;
-            animation: slideIn 0.3s ease;
-            max-width: 400px;
-            box-shadow: var(--shadow-lg);
-        }
-        .toast.success { background: var(--success); color: #fff; }
-        .toast.error { background: var(--danger); color: #fff; }
-        .toast.info { background: var(--accent); color: #fff; }
-        @keyframes slideIn {
-            from { transform: translateX(100%); opacity: 0; }
-            to { transform: translateX(0); opacity: 1; }
-        }
-
-        /* --- IP Tag --- */
-        .ip-tag {
-            display: inline-block;
-            padding: 2px 8px;
-            border-radius: 4px;
-            font-size: 11px;
-            font-weight: 600;
-        }
-        .ip-tag.v4 { background: var(--success-light); color: var(--success); }
-        .ip-tag.v6 { background: var(--accent-light); color: var(--accent); }
-
-        /* --- Protocol Toggle --- */
-        .protocol-toggle {
-            display: flex;
-            gap: 0;
-            margin-bottom: 16px;
-            border-radius: 10px;
-            overflow: hidden;
-            border: 1px solid var(--border);
-            width: fit-content;
-        }
-        .protocol-toggle .toggle-btn {
-            padding: 10px 28px;
-            font-size: 14px;
-            font-weight: 600;
-            cursor: pointer;
-            border: none;
-            background: var(--bg-input);
-            color: var(--text-secondary);
-            transition: all 0.25s;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            font-family: inherit;
-        }
-        .protocol-toggle .toggle-btn:not(:last-child) {
-            border-right: 1px solid var(--border);
-        }
-        .protocol-toggle .toggle-btn.active-v4 {
-            background: var(--success-light);
-            color: var(--success);
-            box-shadow: inset 0 -2px 0 var(--success);
-        }
-        .protocol-toggle .toggle-btn.active-v6 {
-            background: var(--accent-light);
-            color: var(--accent);
-            box-shadow: inset 0 -2px 0 var(--accent);
-        }
-        .protocol-toggle .toggle-btn:hover:not(.active-v4):not(.active-v6) {
-            background: var(--bg-primary);
-            color: var(--text-primary);
-        }
-        .ipv6-notice {
-            background: var(--accent-light);
-            border: 1px solid rgba(79,70,229,0.15);
-            border-radius: 8px;
-            padding: 10px 14px;
-            font-size: 13px;
-            color: var(--accent);
-            margin-bottom: 14px;
-            display: none;
-        }
-
-        /* --- Nodes --- */
-        .nodes-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
-            gap: 16px;
-        }
-        .node-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            padding: 20px;
-            box-shadow: var(--shadow);
-            position: relative;
-        }
-        .node-header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            margin-bottom: 14px;
-        }
-        .node-type {
-            font-size: 15px;
-            font-weight: 600;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-        .node-type .icon-svg { color: var(--accent); }
-        .node-status {
-            font-size: 12px;
-            font-weight: 500;
-            padding: 3px 10px;
-            border-radius: 12px;
-        }
-        .node-status.running {
-            background: var(--success-light);
-            color: var(--success);
-        }
-        .node-status.stopped {
-            background: var(--danger-light);
-            color: var(--danger);
-        }
-        .node-info {
-            display: grid;
-            grid-template-columns: auto 1fr;
-            gap: 6px 12px;
-            font-size: 13px;
-            margin-bottom: 14px;
-        }
-        .node-info .label {
-            color: var(--text-secondary);
-            font-weight: 500;
-            white-space: nowrap;
-        }
-        .node-info .value {
-            color: var(--text-primary);
-            word-break: break-all;
-            font-family: 'Consolas', 'Monaco', monospace;
-            font-size: 12px;
-        }
-        .node-link {
-            background: var(--bg-input);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            padding: 10px 12px;
-            font-size: 11px;
-            font-family: 'Consolas', 'Monaco', monospace;
-            word-break: break-all;
-            line-height: 1.5;
-            color: var(--text-secondary);
-            position: relative;
-            cursor: pointer;
-            transition: border-color 0.2s;
-        }
-        .node-link:hover {
-            border-color: var(--accent);
-        }
-        .node-link .copy-hint {
-            position: absolute;
-            top: 6px;
-            right: 8px;
-            font-size: 11px;
-            color: var(--accent);
-            font-family: inherit;
-            opacity: 0;
-            transition: opacity 0.2s;
-        }
-        .node-link:hover .copy-hint { opacity: 1; }
-        .nodes-empty {
-            text-align: center;
-            color: var(--text-muted);
-            padding: 30px;
-            font-size: 14px;
-        }
-        .ipv6-notice.show { display: block; }
-
-        /* --- Traffic Progress Bar --- */
-        .traffic-cell { min-width: 160px; }
-        .traffic-bar {
-            width: 100%;
-            height: 6px;
-            background: var(--bg-input);
-            border-radius: 3px;
-            overflow: hidden;
-            margin-top: 4px;
-        }
-        .traffic-bar-fill {
-            height: 100%;
-            border-radius: 3px;
-            transition: width 0.3s ease;
-        }
-        .traffic-bar-fill.green { background: var(--success); }
-        .traffic-bar-fill.yellow { background: var(--warning); }
-        .traffic-bar-fill.red { background: var(--danger); }
-        .traffic-text {
-            font-size: 12px;
-            color: var(--text-secondary);
-        }
-        .traffic-text.exceeded {
-            color: var(--danger);
-            font-weight: 600;
-        }
-        .rule-suspended {
-            opacity: 0.5;
-        }
-        .rule-suspended td {
-            text-decoration: line-through;
-            text-decoration-color: var(--danger);
-        }
-        .status-tag {
-            display: inline-block;
-            padding: 2px 8px;
-            border-radius: 4px;
-            font-size: 11px;
-            font-weight: 600;
-        }
-        .status-tag.active { background: var(--success-light); color: var(--success); }
-        .status-tag.suspended { background: var(--danger-light); color: var(--danger); }
-        .status-tag.unreachable { background: #fff3e0; color: #e65100; }
-        .status-tag.checking { background: #f5f5f5; color: #9e9e9e; }
-        .status-tag.gfw-blocked {
-            background: #fef2f2;
-            color: #dc2626;
-            border: 1px solid rgba(220,38,38,0.15);
-            animation: pulse-tag 2s ease-in-out infinite;
-        }
-        @keyframes pulse-tag {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0.6; }
-        }
-        .gfw-banner {
-            background: linear-gradient(135deg, #dc2626, #b91c1c);
-            color: #fff;
-            padding: 14px 20px;
-            border-radius: var(--radius);
-            margin-bottom: 20px;
-            font-size: 14px;
-            font-weight: 600;
-            box-shadow: 0 4px 12px rgba(220,38,38,0.3);
-            animation: pulse-gfw 2s ease-in-out infinite;
-        }
-        @keyframes pulse-gfw {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0.85; }
-        }
-
-        /* --- Node Overview Table --- */
-        .overview-table {
-            width: 100%;
-            border-collapse: collapse;
-        }
-        .overview-table thead th {
-            text-align: left;
-            padding: 10px 16px;
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--text-secondary);
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-            border-bottom: 1px solid var(--border);
-            background: var(--bg-input);
-            white-space: nowrap;
-        }
-        .overview-table tbody td {
-            padding: 12px 16px;
-            font-size: 14px;
-            border-bottom: 1px solid var(--border);
-            white-space: nowrap;
-        }
-        .overview-table tbody tr { transition: background 0.15s; cursor: pointer; }
-        .overview-table tbody tr:hover { background: var(--accent-light); }
-        .overview-table tbody tr:last-child td { border-bottom: none; }
-        .online-dot {
-            display: inline-block;
-            width: 8px; height: 8px;
-            border-radius: 50%;
-            margin-right: 6px;
-        }
-        .online-dot.on { background: var(--success); box-shadow: 0 0 6px var(--success); }
-        .online-dot.off { background: var(--danger); }
-        .node-detail-row td {
-            padding: 0 !important;
-            border-bottom: 1px solid var(--border);
-        }
-        .node-detail-content {
-            padding: 12px 24px;
-            background: var(--bg-input);
-        }
-        .node-detail-content table {
-            width: 100%;
-            font-size: 13px;
-        }
-        .node-detail-content table th {
-            font-weight: 600;
-            color: var(--text-secondary);
-            padding: 6px 12px;
-            text-align: left;
-        }
-        .node-detail-content table td {
-            padding: 6px 12px;
-        }
-        .overview-empty {
-            text-align: center;
-            color: var(--text-muted);
-            padding: 30px;
-            font-size: 14px;
-        }
-
-        /* --- Modal --- */
-        .modal-overlay {
-            position: fixed;
-            top: 0; left: 0; right: 0; bottom: 0;
-            background: rgba(0,0,0,0.3);
-            backdrop-filter: blur(4px);
-            z-index: 500;
-            display: none;
-            align-items: center;
-            justify-content: center;
-        }
-        .modal-overlay.show { display: flex; }
-        .modal-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            padding: 28px;
-            width: 420px;
-            max-width: 90vw;
-            box-shadow: var(--shadow-lg);
-        }
-        .modal-card h3 {
-            font-size: 16px;
-            font-weight: 600;
-            margin-bottom: 20px;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            color: var(--text-primary);
-        }
-        .modal-card h3 .icon-svg { color: var(--accent); }
-        .modal-actions {
-            display: flex;
-            gap: 10px;
-            margin-top: 20px;
-            justify-content: flex-end;
-        }
-        .modal-content {
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            width: 500px;
-            max-width: 92vw;
-            max-height: 90vh;
-            overflow-y: auto;
-            box-shadow: var(--shadow-lg);
-        }
-        .modal-header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding: 18px 24px;
-            border-bottom: 1px solid var(--border);
-        }
-        .modal-header h3 {
-            margin: 0;
-            font-size: 16px;
-            font-weight: 600;
-            color: var(--text-primary);
-        }
-        .modal-close {
-            background: none;
-            border: none;
-            font-size: 22px;
-            line-height: 1;
-            color: var(--text-secondary);
-            cursor: pointer;
-            padding: 2px 6px;
-            border-radius: 6px;
-        }
-        .modal-close:hover {
-            background: var(--bg-input);
-            color: var(--text-primary);
-        }
-        .modal-body {
-            padding: 20px 24px;
-        }
-        .modal-footer {
-            display: flex;
-            justify-content: flex-end;
-            gap: 10px;
-            padding: 14px 24px;
-            border-top: 1px solid var(--border);
-            background: var(--bg-input);
-        }
-        .mobile-menu-btn {
-            display: none;
-            background: none;
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            padding: 6px 8px;
-            color: var(--text-primary);
-            cursor: pointer;
-            align-items: center;
-            justify-content: center;
-        }
-        .sidebar-backdrop {
-            display: none;
-            position: fixed;
-            inset: 0;
-            background: rgba(0,0,0,0.35);
-            z-index: 190;
-        }
-        .sidebar-backdrop.show { display: block; }
-
-        /* --- TG 配置表单特有样式 --- */
-        .tg-form-grid {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 14px;
-        }
-        .tg-form-grid .form-group.full-width {
-            grid-column: 1 / -1;
-        }
-        .toggle-switch {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            padding: 8px 0;
-        }
-        .toggle-switch input[type="checkbox"] {
-            width: 36px;
-            height: 20px;
-            appearance: none;
-            background: var(--border);
-            border-radius: 10px;
-            position: relative;
-            cursor: pointer;
-            transition: background 0.2s;
-        }
-        .toggle-switch input[type="checkbox"]:checked {
-            background: var(--accent);
-        }
-        .toggle-switch input[type="checkbox"]::after {
-            content: '';
-            position: absolute;
-            top: 2px;
-            left: 2px;
-            width: 16px;
-            height: 16px;
-            background: #fff;
-            border-radius: 50%;
-            transition: transform 0.2s;
-        }
-        .toggle-switch input[type="checkbox"]:checked::after {
-            transform: translateX(16px);
-        }
-        .toggle-switch label {
-            font-size: 13px;
-            color: var(--text-secondary);
-            cursor: pointer;
-        }
-
-        /* --- Responsive --- */
-        @media (max-width: 768px) {
-            .mobile-menu-btn { display: inline-flex; }
-            .sidebar {
-                transform: translateX(-100%);
-                transition: transform 0.2s ease;
-            }
-            .sidebar.open {
-                transform: translateX(0);
-            }
-            .app-main { margin-left: 0; }
-            .header { padding: 0 16px; }
-            .content-area { padding: 16px; }
-            .form-grid { grid-template-columns: 1fr; }
-            .service-controls { gap: 6px; }
-            .btn { padding: 7px 12px; font-size: 12px; }
-            .protocol-toggle .toggle-btn { padding: 8px 16px; font-size: 13px; }
-            .tg-form-grid { grid-template-columns: 1fr; }
-        }
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>nftables Forward Panel</title>
+    <script>
+        (function () {
+            var pref = localStorage.getItem('nft_theme') || 'dark';
+            var light = pref === 'light' || (pref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+            document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark');
+        })();
+    </script>
+    <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
 
-<div class="app-layout">
-
+<div class="app">
     <!-- ============================================================
-         侧边栏导航
+         左侧窄边栏分组导航（桌面端）
          ============================================================ -->
-    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
-    <aside class="sidebar" id="sidebar">
-        <div class="sidebar-logo">
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line>
-                <polyline points="21 16 21 21 16 21"></polyline><line x1="15" y1="15" x2="21" y2="21"></line>
-                <line x1="4" y1="4" x2="9" y2="9"></line>
-            </svg>
-            <h1>Forward Pro</h1>
+    <aside class="sidebar" id="sidebar" aria-label="Primary Navigation">
+        <div class="brand">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <div>
+                <div class="brand-name">FORWARD</div>
+                <div class="brand-sub">NFTABLES PANEL</div>
+            </div>
         </div>
-        <nav class="sidebar-nav">
-            <div class="nav-section" data-i18n="nav.forward">转发管理</div>
-            <button class="nav-item active" data-view="nftables">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line>
-                    <line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line>
+
+        <nav class="nav">
+            <button class="nav-item active" data-view="overview" type="button">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="3" y="3" width="7" height="7"></rect>
+                    <rect x="14" y="3" width="7" height="7"></rect>
+                    <rect x="3" y="14" width="7" height="7"></rect>
+                    <rect x="14" y="14" width="7" height="7"></rect>
                 </svg>
-                <span data-i18n="nav.nftables">nftables 规则</span>
-            </button>
-            <button class="nav-item" data-view="realm">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                </svg>
-                <span data-i18n="nav.realm">Realm 规则</span>
+                <span data-i18n="nav.overview">概览</span>
             </button>
 
-            <div class="nav-section" data-i18n="nav.nodesSection">节点与监控</div>
-            <button class="nav-item" data-view="nodes">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect>
-                    <line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line>
+            <div class="nav-group" data-i18n="nav.groupForward">线路与转发</div>
+            <button class="nav-item" data-view="rules" type="button">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                    <polyline points="17 2 21 6 17 10"></polyline>
+                    <line x1="3" y1="6" x2="21" y2="6"></line>
+                    <polyline points="7 22 3 18 7 14"></polyline>
+                    <line x1="21" y1="18" x2="3" y2="18"></line>
                 </svg>
-                <span data-i18n="nav.nodes">节点管理</span>
+                <span data-i18n="nav.rules">转发规则</span>
+                <em class="count" id="navRulesCount">0</em>
+            </button>
+            <button class="nav-item" data-view="realm" type="button">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M12 2L4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3z"></path>
+                </svg>
+                <span data-i18n="nav.realm">Realm 隧道</span>
+                <em class="count" id="navRealmCount">0</em>
             </button>
 
-            <div class="nav-section" data-i18n="nav.notifySection">通知</div>
-            <button class="nav-item" data-view="telegram">
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path>
+            <div class="nav-group" data-i18n="nav.groupInfra">基础设施</div>
+            <button class="nav-item" data-view="nodes" type="button">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="2" y="3" width="20" height="7"></rect>
+                    <rect x="2" y="14" width="20" height="7"></rect>
+                    <line x1="6" y1="6.5" x2="6.01" y2="6.5"></line>
+                    <line x1="6" y1="17.5" x2="6.01" y2="17.5"></line>
                 </svg>
-                <span data-i18n="nav.telegram">Telegram 推送</span>
+                <span data-i18n="nav.nodes">节点与监控</span>
+                <em class="count" id="navNodesCount">1</em>
+            </button>
+
+            <div class="nav-group" data-i18n="nav.groupSystem">系统</div>
+            <button class="nav-item" data-view="more" type="button">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3"></circle>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-2.83 2.83-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21h-4v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06-2.83-2.83.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3v-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06 2.83-2.83.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3h4v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06 2.83 2.83-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21v4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                </svg>
+                <span data-i18n="nav.system">系统与推送</span>
             </button>
         </nav>
+
+        <div class="side-foot">
+            <button class="nav-item" id="sidePwdBtn" type="button">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="4" y="11" width="16" height="10"></rect>
+                    <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+                </svg>
+                <span data-i18n="nav.password">修改密码</span>
+            </button>
+            <button class="nav-item" id="sideLogoutBtn" type="button">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M9 21H4V3h5"></path>
+                    <polyline points="16 17 21 12 16 7"></polyline>
+                    <line x1="21" y1="12" x2="9" y2="12"></line>
+                </svg>
+                <span data-i18n="nav.logout">退出登录</span>
+            </button>
+            <div class="side-meta">
+                <span class="ver" id="panelVersion">v--</span>
+                <div style="display:flex;gap:6px">
+                    <button class="icon-btn txt" id="sideThemeBtn" type="button" title="切换主题">DARK</button>
+                    <button class="icon-btn txt" id="sideLangBtn" type="button" title="English / 中文">EN</button>
+                </div>
+            </div>
+        </div>
     </aside>
 
     <!-- ============================================================
          主内容区
          ============================================================ -->
-    <div class="app-main">
-        <!-- Header -->
-        <div class="header">
-            <div class="header-left">
-                <button class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Menu">
-                    <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line>
-                    </svg>
-                </button>
-                <span class="page-title" id="pageTitle" data-i18n="header.title">nftables 转发管理</span>
+    <div class="main">
+        <!-- 移动端顶部品牌栏 -->
+        <div class="m-top">
+            <div class="brand-wrap">
+                <span class="brand-mark" aria-hidden="true"></span>
+                <span class="brand-name">NFTABLES FORWARD</span>
             </div>
-            <div class="header-right">
-                <div class="status-badge stopped" id="statusBadge">
-                    <div class="status-dot"></div>
-                    <span id="statusText">检测中...</span>
-                </div>
-                <button class="btn btn-ghost btn-sm" id="langToggleBtn" title="English / 中文" style="font-size:13px;font-weight:600;letter-spacing:0.5px">EN</button>
-                <button class="btn btn-ghost btn-sm" id="changePasswordBtn" title="修改密码">
-                    <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <circle cx="12" cy="12" r="3"></circle>
-                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-                    </svg>
-                </button>
-                <button class="btn btn-outline btn-sm" id="logoutBtn">
-                    <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
-                        <polyline points="16 17 21 12 16 7"></polyline>
-                        <line x1="21" y1="12" x2="9" y2="12"></line>
-                    </svg>
-                    <span data-i18n="header.logout">退出</span>
-                </button>
+            <div class="m-acts">
+                <button class="icon-btn txt" id="mThemeBtn" type="button" aria-label="Theme">DARK</button>
+                <button class="icon-btn txt" id="mLangBtn" type="button" aria-label="Language">EN</button>
             </div>
         </div>
 
-        <!-- 内容区：各视图面板 -->
-        <div class="content-area">
+        <!-- 顶栏（动态标题 + 主操作按钮） -->
+        <header class="topbar">
+            <div>
+                <h1 id="pageTitle" data-i18n="view.overview">概览</h1>
+                <div class="sub" id="pageSub">NFTABLES TELEMETRY · LIVE</div>
+            </div>
+            <div class="top-actions" id="topActions">
+                <div class="chip-status desk-only" id="svcStatusChip">
+                    <span class="dot" id="svcStatusDot"></span>
+                    <span id="svcStatusText">检测中...</span>
+                </div>
+                <button class="btn btn-ghost desk-only" id="topRefreshBtn" type="button">
+                    <span class="lbl" data-i18n="btn.refresh">刷新</span>
+                </button>
+                <button class="btn btn-primary" id="topPrimaryBtn" type="button" hidden>
+                    <span class="lbl" id="topPrimaryLabel">新建规则</span>
+                    <span class="arr" aria-hidden="true">&rarr;</span>
+                </button>
+            </div>
+        </header>
 
-            <!-- ============================================================
-                 视图 1: nftables 规则（原版内容 100% 保留）
-                 ============================================================ -->
-            <div class="view-panel active" id="view-nftables">
+        <div class="content">
+            <!-- GFW 封锁警告横幅 -->
+            <div class="banner" id="gfwBanner" hidden role="alert">
+                <span class="sq"></span>
+                <span id="gfwBannerText">检测到服务器 IP 可能被墙（无法连接国内网络），所有中转链路已中断</span>
+            </div>
 
-                <!-- Service Controls -->
-                <div class="service-controls">
-                    <button class="btn btn-success" id="startBtn">
-                        <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-                        <span data-i18n="svc.start">启动</span>
+            <!-- ========================================================
+                 视图 1: 概览 (overview)
+                 ======================================================== -->
+            <section class="view active" id="view-overview">
+                <!-- 顶部 3 格状态（1px 网格分隔） -->
+                <div class="grid-panel stats3">
+                    <button class="stat" data-jump="rules" type="button">
+                        <div class="stat-top">
+                            <span class="eyebrow">
+                                <svg class="ic sm" viewBox="0 0 24 24"><polyline points="17 2 21 6 17 10"></polyline><line x1="3" y1="6" x2="21" y2="6"></line><polyline points="7 22 3 18 7 14"></polyline><line x1="21" y1="18" x2="3" y2="18"></line></svg>
+                                <span data-i18n="kpi.rules">转发规则</span>
+                            </span>
+                            <svg class="ic sm chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                        </div>
+                        <div class="big" id="kpiRulesVal">0<small>/0</small></div>
+                        <div class="foot"><span class="dot" id="kpiRulesDot"></span><span id="kpiRulesFoot">暂无规则</span></div>
                     </button>
-                    <button class="btn btn-danger" id="stopBtn">
-                        <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1"></rect></svg>
-                        <span data-i18n="svc.stop">停止</span>
+
+                    <button class="stat" data-jump="realm" type="button">
+                        <div class="stat-top">
+                            <span class="eyebrow">
+                                <svg class="ic sm" viewBox="0 0 24 24"><path d="M12 2L4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3z"></path></svg>
+                                <span data-i18n="kpi.realm">Realm 隧道</span>
+                            </span>
+                            <svg class="ic sm chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                        </div>
+                        <div class="big" id="kpiRealmVal">0</div>
+                        <div class="foot"><span class="dot" id="kpiRealmDot"></span><span id="kpiRealmFoot">暂无规则</span></div>
                     </button>
-                    <button class="btn btn-warning" id="restartBtn">
-                        <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                            <polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-                        </svg>
-                        <span data-i18n="svc.restart">重启</span>
+
+                    <button class="stat" data-jump="nodes" type="button">
+                        <div class="stat-top">
+                            <span class="eyebrow">
+                                <svg class="ic sm" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7"></rect><rect x="2" y="14" width="20" height="7"></rect></svg>
+                                <span data-i18n="kpi.nodes">监控节点</span>
+                            </span>
+                            <svg class="ic sm chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                        </div>
+                        <div class="big" id="kpiNodesVal">1<small>/1</small></div>
+                        <div class="foot"><span class="dot ok" id="kpiNodesDot"></span><span id="kpiNodesFoot">100% 在线</span></div>
                     </button>
                 </div>
 
-                <!-- GFW 封锁警告横幅（后端检测到被墙时通过 JS 显示） -->
-                <div class="gfw-banner" id="gfwBanner" hidden>
-                    ⚠️ 检测到服务器 IP 可能被墙
-                </div>
+                <!-- 主体两列：左侧节点简表+规则简表 / 右侧流量面板 -->
+                <div class="ov-grid">
+                    <div class="ov-col">
+                        <!-- 节点简表 -->
+                        <div class="panel">
+                            <div class="panel-head">
+                                <h2><span data-i18n="ov.nodesTitle">节点状态</span> <span class="n" id="ovNodesCount">1/1</span></h2>
+                                <button class="link-more" data-jump="nodes" type="button"><span data-i18n="btn.all">全部</span> &rarr;</button>
+                            </div>
+                            <div class="node-mini" id="ovNodesList"></div>
+                        </div>
 
-
-                <!-- Rules Table -->
-                <div class="card">
-                    <div class="card-header">
-                        <h2>
-                            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line>
-                                <line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line>
-                            </svg>
-                            <span data-i18n="rules.title">转发规则列表</span>
-                        </h2>
-                        <span style="font-size:13px;color:var(--text-secondary)" id="ruleCount">共 0 条</span>
+                        <!-- 规则简表 -->
+                        <div class="panel">
+                            <div class="panel-head">
+                                <h2><span data-i18n="ov.rulesTitle">转发规则</span> <span class="n" id="ovRulesCount">0/0</span></h2>
+                                <button class="link-more" data-jump="rules" type="button"><span data-i18n="btn.all">全部</span> &rarr;</button>
+                            </div>
+                            <ul class="rule-mini" id="ovRulesList">
+                                <li class="empty" data-i18n="common.loading">加载中...</li>
+                            </ul>
+                        </div>
                     </div>
-                    <div class="table-wrapper">
-                        <table id="rulesTable">
+
+                    <div class="ov-col">
+                        <!-- 流量面板 -->
+                        <div class="panel">
+                            <div class="panel-head">
+                                <h2><span data-i18n="ov.trafficTitle">流量统计</span></h2>
+                                <span class="eyebrow" data-i18n="ov.trafficTag">TELEMETRY:</span>
+                            </div>
+                            <div class="panel-body">
+                                <div class="eyebrow dim" data-i18n="ov.totalTraffic">转发累计流量</div>
+                                <div class="traffic-total" style="margin-top:6px">
+                                    <div class="big mono" id="ovTotalTraffic">0 B</div>
+                                    <div class="updown" id="ovUpDown">
+                                        <span>&uarr; <b id="ovUpTraffic">0 B</b></span>
+                                        <span>&darr; <b id="ovDownTraffic">0 B</b></span>
+                                    </div>
+                                </div>
+
+                                <div class="chart-meta">
+                                    <span><span data-i18n="ov.last24h">近 24 小时</span> <b id="ov24hTotal">0 B</b></span>
+                                    <span id="ov24hPeak">--</span>
+                                </div>
+
+                                <div id="hourlyChartWrap">
+                                    <div class="chart">
+                                        <div class="chart-y" id="chartY">
+                                            <span>--</span><span>--</span><span>0</span>
+                                        </div>
+                                        <div class="chart-plot">
+                                            <div class="chart-bars" id="chartBars"></div>
+                                        </div>
+                                        <div class="chart-x" id="chartX"></div>
+                                    </div>
+                                </div>
+                                <div class="empty" id="hourlyChartEmpty" hidden data-i18n="ov.hourlyEmpty">暂无 24h 逐小时数据</div>
+
+                                <ul class="rank" id="ovRankList"></ul>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- ========================================================
+                 视图 2: 转发规则 (rules)
+                 ======================================================== -->
+            <section class="view" id="view-rules">
+                <div class="toolbar">
+                    <div class="search">
+                        <svg class="ic sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                        <input type="search" id="ruleSearchInput" placeholder="搜索名称、端口、目标地址或分组...">
+                    </div>
+                    <select class="select" id="ruleStatusFilter" aria-label="Filter status">
+                        <option value="all" data-i18n="filter.all">全部状态</option>
+                        <option value="active" data-i18n="filter.active">运行中</option>
+                        <option value="manual" data-i18n="filter.manual">手动暂停</option>
+                        <option value="quota" data-i18n="filter.quota">超额断流</option>
+                        <option value="unreachable" data-i18n="filter.unreachable">目标不通</option>
+                        <option value="ipv4">IPv4</option>
+                        <option value="ipv6">IPv6</option>
+                    </select>
+                    <select class="select" id="ruleGroupFilter" aria-label="Filter group">
+                        <option value="all" data-i18n="filter.allGroups">全部分组</option>
+                    </select>
+                    <div class="seg" id="rulesViewSeg" role="tablist" aria-label="View mode">
+                        <button class="on" data-mode="group" type="button" data-i18n="viewMode.group">分组</button>
+                        <button data-mode="table" type="button" data-i18n="viewMode.table">表格</button>
+                    </div>
+                    <div class="spacer"></div>
+                    <button class="btn btn-ghost btn-sm desk-only" id="openBatchBtn" type="button">
+                        <span class="lbl" data-i18n="btn.batchImport">批量导入</span>
+                    </button>
+                    <span class="total" id="ruleTotalBadge">0 条</span>
+                </div>
+
+                <!-- 分组视图容器 -->
+                <div id="rulesGroupedWrap"></div>
+
+                <!-- 表格视图容器 -->
+                <div class="panel" id="rulesTableWrap" hidden>
+                    <div class="tbl-wrap">
+                        <table class="tbl">
                             <thead>
                                 <tr>
                                     <th>#</th>
-                                    <th data-i18n="rules.localPort">本机端口</th>
-                                    <th data-i18n="rules.ipType">IP类型</th>
-                                    <th data-i18n="rules.targetAddr">目标地址</th>
-                                    <th data-i18n="rules.targetPort">目标端口</th>
-                                    <th data-i18n="rules.protocol">协议</th>
-                                    <th data-i18n="rules.traffic">流量 / 配额</th>
-                                    <th data-i18n="rules.status">状态</th>
-                                    <th data-i18n="rules.note">备注</th>
-                                    <th data-i18n="rules.actions">操作</th>
+                                    <th data-i18n="tbl.name">名称 / 分组</th>
+                                    <th data-i18n="tbl.route">转发路由</th>
+                                    <th data-i18n="tbl.proto">类型</th>
+                                    <th data-i18n="tbl.traffic">流量 / 配额</th>
+                                    <th data-i18n="tbl.status">状态</th>
+                                    <th data-i18n="tbl.switch">开关</th>
+                                    <th data-i18n="tbl.actions">操作</th>
                                 </tr>
                             </thead>
-                            <tbody id="rulesBody">
-                                <tr class="empty-row"><td colspan="10">加载中...</td></tr>
-                            </tbody>
+                            <tbody id="rulesTableBody"></tbody>
                         </table>
                     </div>
-                    <div class="pagination">
-                        <div class="pagination-controls">
-                            <span>每页</span>
-                            <select id="pageSizeSelect">
-                                <option value="10">10</option>
+                </div>
+
+                <!-- 分页栏（超出单页上限时显示，或提供每页条数切换） -->
+                <div class="panel" id="rulesPagerPanel" style="margin-top:16px">
+                    <div class="pager">
+                        <div class="pager-grp">
+                            <span data-i18n="page.perPage">每页</span>
+                            <select id="pageSizeSelect" aria-label="Page size">
                                 <option value="20">20</option>
-                                <option value="50">50</option>
+                                <option value="50" selected>50</option>
                                 <option value="100">100</option>
                             </select>
-                            <span>条</span>
+                            <span id="pageTotalText">共 0 条</span>
                         </div>
-                        <div class="pagination-controls">
-                            <button class="btn btn-outline btn-sm" id="prevPage" disabled data-i18n="page.prev">上一页</button>
-                            <span id="pageInfo">第 1 / 1 页</span>
-                            <button class="btn btn-outline btn-sm" id="nextPage" disabled data-i18n="page.next">下一页</button>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Add Single Rule -->
-                <div class="card">
-                    <div class="card-header">
-                        <h2>
-                            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="16"></line><line x1="8" y1="12" x2="16" y2="12"></line>
-                            </svg>
-                            <span data-i18n="add.title">添加转发规则</span>
-                        </h2>
-                    </div>
-                    <div class="card-body">
-                        <!-- IPv4/IPv6 Toggle -->
-                        <div class="protocol-toggle" id="protocolToggle">
-                            <button class="toggle-btn active-v4" data-proto="ipv4" id="toggleV4">
-                                <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
-                                IPv4
-                            </button>
-                            <button class="toggle-btn" data-proto="ipv6" id="toggleV6">
-                                <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
-                                IPv6
-                            </button>
-                        </div>
-
-                        <div class="ipv6-notice" id="ipv6Notice">
-                            IPv6 地址请使用方括号包裹，例如：<code>[2001:db8::1]</code>  ·  nftables 将使用 <code>inet</code> 表进行双栈转发
-                        </div>
-
-                        <div class="form-grid">
-                            <div class="form-group">
-                                <label data-i18n="add.localPort">本机端口</label>
-                                <input type="number" id="localPort" placeholder="如: 2222" min="1" max="65535">
-                            </div>
-                            <div class="form-group">
-                                <label id="addrLabel">目标 IPv4 地址</label>
-                                <input type="text" id="remoteAddr" placeholder="如: 6.6.6.6">
-                            </div>
-                            <div class="form-group">
-                                <label data-i18n="add.targetPort">目标端口</label>
-                                <input type="number" id="remotePort" placeholder="如: 6666" min="1" max="65535">
-                            </div>
-                            <div class="form-group">
-                                <label data-i18n="add.note">备注（可选）</label>
-                                <input type="text" id="ruleNote" placeholder="如: 东京节点">
-                            </div>
-                            <div class="form-group">
-                                <label data-i18n="add.quota">月配额 GB（可选）</label>
-                                <input type="number" id="ruleQuota" placeholder="0 = 不限额" min="0" step="1">
-                            </div>
-                            <div class="form-group">
-                                <label data-i18n="add.resetDay">重置日（可选）</label>
-                                <input type="number" id="ruleResetDay" placeholder="每月几号自动清零 (1-31，0=不重置)" min="0" max="31" step="1">
-                            </div>
-                            <div class="form-group">
-                                <button class="btn btn-primary" id="addRuleBtn" style="margin-top:20px">
-                                    <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                                    <span data-i18n="add.submit">添加规则</span>
-                                </button>
-                            </div>
+                        <div class="pager-grp">
+                            <button class="btn btn-ghost btn-sm" id="prevPage" type="button" disabled><span class="lbl" data-i18n="page.prev">上一页</span></button>
+                            <span id="pageInfo">1 / 1</span>
+                            <button class="btn btn-ghost btn-sm" id="nextPage" type="button" disabled><span class="lbl" data-i18n="page.next">下一页</span></button>
                         </div>
                     </div>
                 </div>
+            </section>
 
-                <!-- Batch Add Rules -->
-                <div class="card">
-                    <div class="card-header">
-                        <h2>
-                            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
-                                <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line>
-                            </svg>
-                            <span data-i18n="batch.title">批量添加转发规则</span>
-                        </h2>
-                    </div>
-                    <div class="card-body">
-                        <div class="form-group">
-                            <label>每行一条规则</label>
-                            <textarea id="batchRules" rows="5" placeholder="IPv4: 中转端口:落地IP:目标端口&#10;IPv6: 中转端口:[IPv6地址]:目标端口&#10;&#10;示例:&#10;2222:6.6.6.6:6666&#10;3333:[2001:db8::1]:7777"></textarea>
-                        </div>
-                        <div class="form-hint">
-                            IPv4 格式：<code>中转端口:落地IP:目标端口</code> &nbsp;|&nbsp;
-                            IPv6 格式：<code>中转端口:[IPv6地址]:目标端口</code>
-                        </div>
-                        <button class="btn btn-primary" id="batchAddBtn" style="margin-top:14px">
-                            <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                            <span data-i18n="batch.submit">批量添加</span>
+            <!-- ========================================================
+                 视图 3: Realm 隧道 (realm)
+                 ======================================================== -->
+            <section class="view" id="view-realm">
+                <div class="panel">
+                    <div class="panel-head">
+                        <h2><span data-i18n="realm.title">Realm 转发规则</span> <span class="n" id="realmCountBadge">0</span></h2>
+                        <button class="btn btn-ghost btn-sm" id="refreshRealmBtn" type="button">
+                            <span class="lbl" data-i18n="btn.refresh">刷新</span>
                         </button>
                     </div>
-                </div>
-
-            </div><!-- /view-nftables -->
-
-            <!-- ============================================================
-                 视图 2: Realm 规则
-                 ============================================================ -->
-            <div class="view-panel" id="view-realm">
-                <!-- Realm 规则列表 -->
-                <div class="card">
-                    <div class="card-header">
-                        <h2>
-                            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                            </svg>
-                            Realm 转发规则
-                        </h2>
-                        <button class="btn btn-outline btn-sm" id="refreshRealmBtn">
-                            <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                                <polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-                            </svg>
-                            刷新
-                        </button>
-                    </div>
-                    <div class="table-wrapper">
-                        <table>
+                    <div class="tbl-wrap realm-table-wrap">
+                        <table class="tbl">
                             <thead>
                                 <tr>
                                     <th>#</th>
-                                    <th>监听端口</th>
-                                    <th>协议</th>
-                                    <th>目标地址</th>
-                                    <th>目标端口</th>
-                                    <th>备注</th>
-                                    <th>操作</th>
+                                    <th data-i18n="realm.listenPort">监听端口</th>
+                                    <th data-i18n="realm.network">协议</th>
+                                    <th data-i18n="realm.target">目标地址</th>
+                                    <th data-i18n="realm.note">备注</th>
+                                    <th data-i18n="tbl.actions">操作</th>
                                 </tr>
                             </thead>
-                            <tbody id="realmRulesBody">
-                                <tr class="empty-row"><td colspan="7">加载中...</td></tr>
+                            <tbody id="realmTableBody">
+                                <tr><td colspan="6" class="empty" data-i18n="common.loading">加载中...</td></tr>
                             </tbody>
+                        </table>
+                    </div>
+                    <div class="realm-cards" id="realmCardsBody"></div>
+                </div>
+            </section>
+
+            <!-- ========================================================
+                 视图 4: 节点与监控 (nodes)
+                 ======================================================== -->
+            <section class="view" id="view-nodes">
+                <div class="toolbar">
+                    <div class="search">
+                        <svg class="ic sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                        <input type="search" id="nodeSearchInput" placeholder="搜索节点名称或地址...">
+                    </div>
+                    <div class="seg" id="nodeFilterSeg">
+                        <button class="on" data-filter="all" type="button" data-i18n="filter.all">全部</button>
+                        <button data-filter="online" type="button" data-i18n="overview.online">在线</button>
+                        <button data-filter="offline" type="button" data-i18n="overview.offline">离线</button>
+                    </div>
+                    <div class="seg" id="nodesViewSeg">
+                        <button class="on" data-mode="card" type="button" data-i18n="viewMode.card">卡片</button>
+                        <button data-mode="table" type="button" data-i18n="viewMode.table">表格</button>
+                    </div>
+                    <div class="spacer"></div>
+                    <div class="updown" id="nodesNetRate">
+                        <span>&uarr; <b id="hostTxRate">--</b></span>
+                        <span>&darr; <b id="hostRxRate">--</b></span>
+                    </div>
+                </div>
+
+                <!-- 卡片视图（本机 + 远端监控节点） -->
+                <div class="grid-panel ncards" id="nodesCardsWrap"></div>
+
+                <!-- 表格视图（本机 + 远端监控节点，可展开查看远端规则） -->
+                <div class="panel" id="nodesTableWrap" hidden>
+                    <div class="tbl-wrap">
+                        <table class="tbl">
+                            <thead>
+                                <tr>
+                                    <th data-i18n="overview.node">节点</th>
+                                    <th data-i18n="tbl.status">状态</th>
+                                    <th>CPU / MEM / DISK</th>
+                                    <th data-i18n="overview.rules">规则数</th>
+                                    <th data-i18n="overview.used">流量 / 配额</th>
+                                    <th data-i18n="overview.lastUpdate">速率 / 更新</th>
+                                    <th data-i18n="tbl.actions">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="nodesTableBody"></tbody>
                         </table>
                     </div>
                 </div>
 
-                <!-- 添加 Realm 规则 -->
-                <div class="card">
-                    <div class="card-header">
-                        <h2>
-                            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="16"></line><line x1="8" y1="12" x2="16" y2="12"></line>
-                            </svg>
-                            添加 Realm 规则
-                        </h2>
+                <!-- 本地已部署节点（Xray Reality / Shadowsocks） -->
+                <div class="panel" style="margin-top:20px">
+                    <div class="panel-head">
+                        <h2><span data-i18n="nodes.deployedTitle">本地已部署代理节点</span></h2>
+                        <button class="btn btn-ghost btn-sm" id="refreshDeployedBtn" type="button">
+                            <span class="lbl" data-i18n="btn.refresh">刷新</span>
+                        </button>
                     </div>
-                    <div class="card-body">
-                        <div class="form-grid">
-                            <div class="form-group">
-                                <label>监听端口</label>
-                                <input type="number" id="realmListenPort" placeholder="如: 2222" min="1" max="65535">
+                    <div class="grid-panel deploy-grid" id="deployedNodesWrap" style="border:0"></div>
+                </div>
+            </section>
+
+            <!-- ========================================================
+                 视图 5: 系统与更多 (more)
+                 ======================================================== -->
+            <section class="view" id="view-more">
+                <div class="sys-grid">
+                    <!-- nftables 服务控制 -->
+                    <div class="panel">
+                        <div class="panel-head">
+                            <h2><span data-i18n="sys.serviceTitle">nftables 服务控制</span></h2>
+                            <span class="tag" id="sysSvcTag">--</span>
+                        </div>
+                        <div class="panel-body">
+                            <div class="eyebrow" style="margin-bottom:12px" data-i18n="sys.serviceControls">SERVICE OPERATIONS:</div>
+                            <div class="svc-row">
+                                <button class="btn btn-primary" id="startBtn" type="button">
+                                    <span class="lbl" data-i18n="svc.start">启动</span>
+                                    <span class="arr" aria-hidden="true">&rarr;</span>
+                                </button>
+                                <button class="btn btn-danger" id="stopBtn" type="button">
+                                    <span class="lbl" data-i18n="svc.stop">停止</span>
+                                </button>
+                                <button class="btn" id="restartBtn" type="button">
+                                    <span class="lbl" data-i18n="svc.restart">重启重载</span>
+                                </button>
                             </div>
-                            <div class="form-group">
-                                <label>协议</label>
-                                <select id="realmNetwork">
-                                    <option value="tcp+udp">TCP + UDP</option>
-                                    <option value="tcp">TCP</option>
-                                    <option value="udp">UDP</option>
-                                </select>
+                            <ul class="dl" style="margin-top:18px">
+                                <li><span><span class="sq"></span><span data-i18n="sys.gfwLabel">GFW 状态</span></span><span id="sysGfwStatus">--</span></li>
+                                <li><span><span class="sq"></span><span data-i18n="sys.osLabel">系统环境</span></span><span class="mono" id="sysOsInfo">--</span></li>
+                                <li><span><span class="sq"></span><span data-i18n="sys.uptimeLabel">运行时长</span></span><span class="mono" id="sysUptime">--</span></li>
+                                <li><span><span class="sq"></span><span data-i18n="sys.verLabel">面板版本</span></span><span class="mono" id="sysVersion">--</span></li>
+                            </ul>
+                        </div>
+                    </div>
+
+                    <!-- 界面偏好与账户 -->
+                    <div class="panel">
+                        <div class="panel-head">
+                            <h2><span data-i18n="sys.prefsTitle">界面与账户</span></h2>
+                            <span class="eyebrow" data-i18n="sys.prefsTag">PREFERENCES:</span>
+                        </div>
+                        <div class="panel-body">
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:14px;border-bottom:1px dashed var(--line)">
+                                <div>
+                                    <div style="font-weight:600" data-i18n="sys.themeLabel">外观主题</div>
+                                    <div class="hint" data-i18n="sys.themeHint">默认暗色，支持浅色与跟随系统</div>
+                                </div>
+                                <div class="theme-pill" id="themePill">
+                                    <button data-theme-val="dark" type="button" data-i18n="theme.dark">暗色</button>
+                                    <button data-theme-val="light" type="button" data-i18n="theme.light">浅色</button>
+                                    <button data-theme-val="system" type="button" data-i18n="theme.system">跟随系统</button>
+                                </div>
                             </div>
-                            <div class="form-group">
-                                <label>目标地址</label>
-                                <input type="text" id="realmRemoteAddr" placeholder="如: 6.6.6.6">
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 0;border-bottom:1px dashed var(--line)">
+                                <div>
+                                    <div style="font-weight:600" data-i18n="sys.langLabel">显示语言</div>
+                                    <div class="hint" data-i18n="sys.langHint">中英双语即时切换</div>
+                                </div>
+                                <div class="theme-pill" id="langPill">
+                                    <button data-lang-val="zh" type="button">中文</button>
+                                    <button data-lang-val="en" type="button">EN</button>
+                                </div>
                             </div>
-                            <div class="form-group">
-                                <label>目标端口</label>
-                                <input type="number" id="realmRemotePort" placeholder="如: 6666" min="1" max="65535">
+                            <div class="svc-row" style="margin-top:16px">
+                                <button class="btn" id="morePwdBtn" type="button">
+                                    <span class="lbl" data-i18n="nav.password">修改密码</span>
+                                    <span class="arr" aria-hidden="true">&rarr;</span>
+                                </button>
+                                <button class="btn btn-danger" id="moreLogoutBtn" type="button">
+                                    <span class="lbl" data-i18n="nav.logout">退出登录</span>
+                                </button>
                             </div>
-                            <div class="form-group">
-                                <label>备注（可选）</label>
-                                <input type="text" id="realmNote" placeholder="如: 落地机 A">
+                        </div>
+                    </div>
+
+                    <!-- Telegram 推送配置 -->
+                    <div class="panel" style="grid-column:1 / -1">
+                        <div class="panel-head">
+                            <h2><span data-i18n="tg.title">Telegram 推送配置</span></h2>
+                            <span class="eyebrow">NOTIFICATIONS:</span>
+                        </div>
+                        <div class="panel-body">
+                            <div class="form-grid">
+                                <div class="field">
+                                    <label for="tgBotToken">Bot Token</label>
+                                    <input type="text" id="tgBotToken" placeholder="123456:ABC-DEF...">
+                                </div>
+                                <div class="field">
+                                    <label for="tgChatID">Chat ID</label>
+                                    <input type="text" id="tgChatID" placeholder="-1001234567890">
+                                </div>
+                                <div class="field">
+                                    <label for="tgReportTime" data-i18n="tg.reportTime">每日报告时间</label>
+                                    <input type="time" id="tgReportTime" value="08:00">
+                                </div>
                             </div>
-                            <div class="form-group">
-                                <button class="btn btn-primary" id="addRealmRuleBtn" style="margin-top:20px">
-                                    <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                                    添加规则
+                            <div class="check-list" style="margin-top:14px">
+                                <div class="check">
+                                    <span><span class="sq"></span><span data-i18n="tg.enabled">启用 Telegram 推送</span></span>
+                                    <label class="switch"><input type="checkbox" id="tgEnabled"><span class="track"></span></label>
+                                </div>
+                                <div class="check">
+                                    <span><span class="sq"></span><span data-i18n="tg.dailyReport">每日流量报告</span></span>
+                                    <label class="switch"><input type="checkbox" id="tgDailyReport"><span class="track"></span></label>
+                                </div>
+                                <div class="check">
+                                    <span><span class="sq"></span><span data-i18n="tg.alertQuota">配额用尽告警</span></span>
+                                    <label class="switch"><input type="checkbox" id="tgAlertQuota"><span class="track"></span></label>
+                                </div>
+                                <div class="check">
+                                    <span><span class="sq"></span><span data-i18n="tg.alertGfw">GFW 封锁告警</span></span>
+                                    <label class="switch"><input type="checkbox" id="tgAlertGFW"><span class="track"></span></label>
+                                </div>
+                            </div>
+                            <div class="form-actions">
+                                <button class="btn" id="testTgBtn" type="button">
+                                    <span class="lbl" data-i18n="tg.testBtn">测试发送</span>
+                                </button>
+                                <button class="btn btn-primary" id="saveTgConfigBtn" type="button">
+                                    <span class="lbl" data-i18n="tg.saveBtn">保存配置</span>
+                                    <span class="arr" aria-hidden="true">&rarr;</span>
                                 </button>
                             </div>
                         </div>
                     </div>
                 </div>
-            </div><!-- /view-realm -->
+            </section>
+        </div>
+    </div>
+</div>
 
-            <!-- ============================================================
-                 视图 3: 节点管理
-                 ============================================================ -->
-            <div class="view-panel" id="view-nodes">
+<!-- ============================================================
+     移动端底部 5 项胶囊 Tab 栏 (≤768px)
+     ============================================================ -->
+<nav class="tabbar" aria-label="Mobile Navigation">
+    <button class="active" data-view="overview" type="button">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect></svg>
+        <span data-i18n="tab.overview">概览</span>
+    </button>
+    <button data-view="rules" type="button">
+        <svg class="ic" viewBox="0 0 24 24"><polyline points="17 2 21 6 17 10"></polyline><line x1="3" y1="6" x2="21" y2="6"></line><polyline points="7 22 3 18 7 14"></polyline><line x1="21" y1="18" x2="3" y2="18"></line></svg>
+        <span data-i18n="tab.rules">转发</span>
+    </button>
+    <button data-view="realm" type="button">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M12 2L4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3z"></path></svg>
+        <span data-i18n="tab.realm">Realm</span>
+    </button>
+    <button data-view="nodes" type="button">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7"></rect><rect x="2" y="14" width="20" height="7"></rect></svg>
+        <span data-i18n="tab.nodes">节点</span>
+    </button>
+    <button data-view="more" type="button">
+        <svg class="ic" viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"></line><line x1="4" y1="12" x2="20" y2="12"></line><line x1="4" y1="17" x2="20" y2="17"></line></svg>
+        <span data-i18n="tab.more">更多</span>
+    </button>
+</nav>
 
-                <!-- 管理监控节点 -->
-                <div class="card" style="margin-bottom:20px" id="nodeManageCard">
-                    <div class="card-header">
-                        <h2>
-                            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect>
-                                <line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line>
-                            </svg>
-                            <span data-i18n="nodeManage.title">管理监控节点</span>
-                        </h2>
-                    </div>
-                    <div class="card-body">
-                        <div id="nodeManageList" style="margin-bottom:12px"></div>
-                        <div class="form-grid" style="grid-template-columns: repeat(3, 1fr) auto; gap:10px; align-items:end">
-                            <div class="form-group">
-                                <label>节点名称</label>
-                                <input type="text" id="nodeManageName" placeholder="如: 东京中转">
-                            </div>
-                            <div class="form-group">
-                                <label>节点地址</label>
-                                <input type="text" id="nodeManageURL" placeholder="如: https://1.2.3.4:3456">
-                            </div>
-                            <div class="form-group">
-                                <label>Metrics Token</label>
-                                <input type="text" id="nodeManageToken" placeholder="被控端的 Token">
-                            </div>
-                            <div class="form-group">
-                                <button class="btn btn-primary btn-sm" id="addNodeBtn" style="margin-top:20px">添加节点</button>
-                            </div>
-                        </div>
-                    </div>
+<!-- ============================================================
+     规则详情抽屉（桌面右侧抽屉 / 移动端底部弹层）
+     ============================================================ -->
+<div class="drawer-overlay" id="ruleDrawerOverlay"></div>
+<aside class="drawer" id="ruleDrawer" aria-hidden="true">
+    <div class="grab" aria-hidden="true"></div>
+    <div class="drawer-head">
+        <div style="min-width:0">
+            <div class="eyebrow" id="drawerEyebrow">RULE DETAIL:</div>
+            <h3 id="drawerTitle">--</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px" id="drawerTags"></div>
+        </div>
+        <button class="icon-btn" id="closeDrawerBtn" type="button" aria-label="Close">&times;</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+    <div class="drawer-foot" id="drawerFoot"></div>
+</aside>
+
+<!-- ============================================================
+     弹窗 1: 新建 / 批量导入转发规则
+     ============================================================ -->
+<div class="overlay" id="addRuleModal" role="dialog" aria-modal="true">
+    <div class="modal wide">
+        <div class="modal-head">
+            <div>
+                <div class="eyebrow">FORWARDING RULE:</div>
+                <h3 data-i18n="add.modalTitle">新建转发规则</h3>
+            </div>
+            <button class="icon-btn" data-close="addRuleModal" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="tabs" id="addModalTabs">
+            <button class="on" data-tab="single" type="button" data-i18n="add.tabSingle">单条添加</button>
+            <button data-tab="batch" type="button" data-i18n="add.tabBatch">批量导入</button>
+        </div>
+        <div class="modal-body" id="addSinglePane">
+            <div style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <div class="seg" id="protoSeg">
+                    <button class="on" data-proto="ipv4" type="button">IPv4</button>
+                    <button data-proto="ipv6" type="button">IPv6</button>
                 </div>
-
-                <!-- 节点总览大盘 -->
-                <div class="card" style="margin-bottom:20px" id="overviewCard" hidden>
-                    <div class="card-header">
-                        <h2>
-                            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line>
-                                <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
-                            </svg>
-                            <span data-i18n="overview.title">节点总览</span>
-                        </h2>
-                        <button class="btn btn-outline btn-sm" id="refreshOverviewBtn">
-                            <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                                <polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-                            </svg>
-                            <span data-i18n="btn.refresh">刷新</span>
-                        </button>
-                    </div>
-                    <div class="table-wrapper">
-                        <table class="overview-table">
-                            <thead>
-                                <tr>
-                                    <th data-i18n="overview.node">节点名</th>
-                                    <th data-i18n="overview.online">在线</th>
-                                    <th data-i18n="overview.rules">规则数</th>
-                                    <th data-i18n="overview.used">总已用</th>
-                                    <th data-i18n="overview.quota">总配额</th>
-                                    <th data-i18n="overview.lastUpdate">最后更新</th>
-                                </tr>
-                            </thead>
-                            <tbody id="overviewBody">
-                                <tr><td colspan="6" class="overview-empty">加载中...</td></tr>
-                            </tbody>
-                        </table>
-                    </div>
+                <span class="hint">TCP + UDP</span>
+            </div>
+            <div class="notice" id="ipv6Notice" hidden data-i18n="add.ipv6Notice">
+                IPv6 目标将自动补全方括号，例如 <code>[2001:db8::1]</code>，由 nftables <code>inet</code> 表双栈转发。
+            </div>
+            <div class="form-grid">
+                <div class="field">
+                    <label for="localPort" data-i18n="add.localPort">本机端口</label>
+                    <input type="number" id="localPort" placeholder="如: 2222" min="1" max="65535">
                 </div>
-
-                <!-- 已部署节点 -->
-                <div class="card" style="margin-bottom:20px">
-                    <div class="card-header">
-                        <h2>
-                            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect>
-                                <line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line>
-                            </svg>
-                            <span data-i18n="nodes.title">已部署节点</span>
-                        </h2>
-                        <button class="btn btn-outline btn-sm" id="refreshNodesBtn">
-                            <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                                <polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-                            </svg>
-                            刷新
-                        </button>
-                    </div>
-                    <div class="card-body">
-                        <div id="nodesContainer" class="nodes-grid">
-                            <div class="nodes-empty">加载中...</div>
-                        </div>
-                    </div>
+                <div class="field">
+                    <label for="remoteAddr" id="addrLabel" data-i18n="proto.v4Label">目标 IPv4 / 域名</label>
+                    <input type="text" id="remoteAddr" placeholder="如: 6.6.6.6 或 example.com">
                 </div>
-
-                <!-- 远程节点配置编辑弹窗 -->
-                <div id="remoteNodeModal" class="modal-overlay" style="display:none">
-                    <div class="modal-content" style="max-width:500px">
-                        <div class="modal-header">
-                            <h3 id="remoteNodeModalTitle">编辑远程节点配置</h3>
-                            <button class="modal-close" id="closeRemoteNodeModal">&times;</button>
-                        </div>
-                        <div class="modal-body">
-                            <input type="hidden" id="remoteNodeId">
-                            <input type="hidden" id="remoteNodeType">
-                            <div class="form-group" style="margin-bottom:14px">
-                                <label data-i18n="remote.protoType">协议类型</label>
-                                <select id="remoteNodeTypeSelect" style="width:200px">
-                                    <option value="xray">Xray Reality (VLESS)</option>
-                                    <option value="ss">Shadowsocks</option>
-                                </select>
-                            </div>
-                            <!-- Xray Reality 字段 -->
-                            <div id="remoteXrayFields">
-                                <div class="form-group" style="margin-bottom:12px">
-                                    <label>SNI (伪装域名)</label>
-                                    <input type="text" id="remoteXraySNI" placeholder="如: www.microsoft.com">
-                                </div>
-                                <div class="form-group" style="margin-bottom:12px">
-                                    <label>Dest (目标回落 host:port)</label>
-                                    <input type="text" id="remoteXrayDest" placeholder="如: www.microsoft.com:443 或 [2001:db8::1]:443">
-                                </div>
-                                <div class="form-group" style="margin-bottom:12px">
-                                    <label data-i18n="remote.port">端口</label>
-                                    <input type="number" id="remoteXrayPort" placeholder="如: 443" min="1" max="65535">
-                                </div>
-                                <div class="form-group" style="margin-bottom:12px">
-                                    <label>Short ID</label>
-                                    <input type="text" id="remoteXrayShortID" placeholder="如: 88">
-                                </div>
-                                <div class="form-group" style="margin-bottom:12px">
-                                    <label>Fingerprint</label>
-                                    <select id="remoteXrayFingerprint">
-                                        <option value="">不修改</option>
-                                        <option value="chrome">chrome</option>
-                                        <option value="firefox">firefox</option>
-                                        <option value="safari">safari</option>
-                                        <option value="ios">ios</option>
-                                        <option value="android">android</option>
-                                        <option value="edge">edge</option>
-                                        <option value="360">360</option>
-                                        <option value="qq">qq</option>
-                                        <option value="random">random</option>
-                                        <option value="randomized">randomized</option>
-                                    </select>
-                                </div>
-                                <div class="form-group" style="margin-bottom:12px">
-                                    <label>SpiderX</label>
-                                    <input type="text" id="remoteXraySpiderX" placeholder="如: /">
-                                </div>
-                            </div>
-                            <!-- Shadowsocks 字段 -->
-                            <div id="remoteSsFields" style="display:none">
-                                <div class="form-group" style="margin-bottom:12px">
-                                    <label>端口</label>
-                                    <input type="number" id="remoteSsPort" placeholder="如: 8388" min="1" max="65535">
-                                </div>
-                                <div class="form-group" style="margin-bottom:12px">
-                                    <label>密码</label>
-                                    <input type="text" id="remoteSsPassword" placeholder="新密码（留空不修改）">
-                                </div>
-                                <div class="form-group" style="margin-bottom:12px">
-                                    <label>加密方式</label>
-                                    <select id="remoteSsMethod">
-                                        <option value="">不修改</option>
-                                        <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
-                                        <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
-                                        <option value="aes-128-gcm">aes-128-gcm</option>
-                                        <option value="aes-256-gcm">aes-256-gcm</option>
-                                        <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
-                                    </select>
-                                </div>
-                            </div>
-                            <p style="font-size:12px;color:var(--text-muted);margin-top:8px">留空的字段不会被修改。提交后会自动重启对应服务。</p>
-                        </div>
-                        <div class="modal-footer">
-                            <button class="btn btn-outline btn-sm" id="cancelRemoteNodeModal">取消</button>
-                            <button class="btn btn-primary btn-sm" id="submitRemoteNodeModal">保存并重启</button>
-                        </div>
-                    </div>
+                <div class="field">
+                    <label for="remotePort" data-i18n="add.targetPort">目标端口</label>
+                    <input type="number" id="remotePort" placeholder="如: 6666" min="1" max="65535">
                 </div>
-
-            </div><!-- /view-nodes -->
-
-            <!-- ============================================================
-                 视图 4: Telegram 推送配置
-                 ============================================================ -->
-            <div class="view-panel" id="view-telegram">
-                <div class="card">
-                    <div class="card-header">
-                        <h2>
-                            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path>
-                            </svg>
-                            Telegram 推送配置
-                        </h2>
-                    </div>
-                    <div class="card-body">
-                        <div class="tg-form-grid">
-                            <div class="form-group">
-                                <label>Bot Token</label>
-                                <input type="text" id="tgBotToken" placeholder="如: 123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11">
-                            </div>
-                            <div class="form-group">
-                                <label>Chat ID</label>
-                                <input type="text" id="tgChatID" placeholder="如: -1001234567890">
-                            </div>
-                            <div class="form-group">
-                                <label>推送时间（每日报告）</label>
-                                <input type="time" id="tgReportTime" value="08:00">
-                            </div>
-                            <div class="form-group full-width">
-                                <div class="toggle-switch">
-                                    <input type="checkbox" id="tgEnabled">
-                                    <label for="tgEnabled">启用 Telegram 推送</label>
-                                </div>
-                                <div class="toggle-switch">
-                                    <input type="checkbox" id="tgDailyReport">
-                                    <label for="tgDailyReport">每日流量报告</label>
-                                </div>
-                                <div class="toggle-switch">
-                                    <input type="checkbox" id="tgAlertQuota">
-                                    <label for="tgAlertQuota">配额用尽告警</label>
-                                </div>
-                                <div class="toggle-switch">
-                                    <input type="checkbox" id="tgAlertGFW">
-                                    <label for="tgAlertGFW">GFW 封锁告警</label>
-                                </div>
-                            </div>
-                        </div>
-                        <div style="display:flex;gap:10px;margin-top:20px">
-                            <button class="btn btn-primary" id="saveTgConfigBtn">
-                                <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
-                                保存配置
-                            </button>
-                            <button class="btn btn-outline" id="testTgBtn">
-                                <svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M22 2L11 13"></path><path d="M22 2l-7 20-4-9-9-4 20-7z"></path></svg>
-                                测试发送
-                            </button>
-                        </div>
-                    </div>
+                <div class="field">
+                    <label for="ruleNote" data-i18n="add.note">名称 / 备注（可选）</label>
+                    <input type="text" id="ruleNote" placeholder="如: 东京落地">
                 </div>
-            </div><!-- /view-telegram -->
+                <div class="field">
+                    <label for="ruleGroup" data-i18n="add.group">分组（可选，≤32字符）</label>
+                    <input type="text" id="ruleGroup" list="groupSuggestions" maxlength="32" placeholder="如: 亚太中转">
+                </div>
+                <div class="field">
+                    <label for="ruleQuota" data-i18n="add.quota">月配额 GB（0=不限）</label>
+                    <input type="number" id="ruleQuota" placeholder="0" min="0" step="0.5">
+                </div>
+                <div class="field">
+                    <label for="ruleResetDay" data-i18n="add.resetDay">账期重置日 (1-31)</label>
+                    <input type="number" id="ruleResetDay" placeholder="0 = 不自动重置" min="0" max="31" step="1">
+                </div>
+            </div>
+        </div>
+        <div class="modal-body" id="addBatchPane" hidden>
+            <div class="field" style="margin-bottom:14px">
+                <label for="batchGroup" data-i18n="batch.group">统一分组（可选）</label>
+                <input type="text" id="batchGroup" list="groupSuggestions" maxlength="32" placeholder="留空则不分组">
+            </div>
+            <div class="field">
+                <label for="batchRules" data-i18n="batch.lines">每行一条规则</label>
+                <textarea id="batchRules" rows="6" placeholder="2222:6.6.6.6:6666&#10;3333:[2001:db8::1]:7777"></textarea>
+            </div>
+            <div class="hint" style="margin-top:10px" data-i18n="batch.hint">
+                IPv4: <code>本机端口:目标IP:目标端口</code> &nbsp;|&nbsp; IPv6: <code>本机端口:[IPv6]:目标端口</code>
+            </div>
+        </div>
+        <div class="modal-foot">
+            <button class="btn btn-ghost" data-close="addRuleModal" type="button"><span class="lbl" data-i18n="btn.cancel">取消</span></button>
+            <button class="btn btn-primary" id="submitAddRuleBtn" type="button">
+                <span class="lbl" id="submitAddRuleText" data-i18n="add.submit">添加规则</span>
+                <span class="arr" aria-hidden="true">&rarr;</span>
+            </button>
+        </div>
+    </div>
+</div>
+<datalist id="groupSuggestions"></datalist>
 
-        </div><!-- /content-area -->
-    </div><!-- /app-main -->
-</div><!-- /app-layout -->
-
-    <!-- 编辑规则模态框 -->
-    <div class="modal-overlay" id="editModal">
-        <div class="modal-card">
-            <h3>
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
-                    <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
-                </svg>
-                <span data-i18n="edit.title">编辑转发规则</span>
-            </h3>
+<!-- ============================================================
+     弹窗 2: 编辑转发规则
+     ============================================================ -->
+<div class="overlay" id="editRuleModal" role="dialog" aria-modal="true">
+    <div class="modal">
+        <div class="modal-head">
+            <div>
+                <div class="eyebrow">EDIT RULE:</div>
+                <h3 data-i18n="edit.title">编辑转发规则</h3>
+            </div>
+            <button class="icon-btn" data-close="editRuleModal" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
             <input type="hidden" id="editRuleId">
-            <div class="form-group" style="margin-bottom:14px">
-                <label>本机端口（中转端口）</label>
-                <input type="number" id="editLocalPort" placeholder="1-65535" min="1" max="65535">
-            </div>
-            <div class="form-group" style="margin-bottom:14px">
-                <label>目标地址</label>
-                <input type="text" id="editRemoteAddr" placeholder="IPv4/IPv6/域名">
-            </div>
-            <div class="form-group" style="margin-bottom:14px">
-                <label>目标端口</label>
-                <input type="number" id="editRemotePort" placeholder="1-65535" min="1" max="65535">
-            </div>
-            <div class="form-group" style="margin-bottom:14px">
-                <label>备注（可选）</label>
-                <input type="text" id="editRuleNote" placeholder="备注信息">
-            </div>
-            <div class="form-group" style="margin-bottom:14px">
-                <label>月配额 GB（0 = 不限额）</label>
-                <input type="number" id="editQuotaGB" placeholder="如: 100" min="0" step="1">
-            </div>
-            <div class="form-group" style="margin-bottom:0">
-                <label>重置日（0 = 不自动重置）</label>
-                <input type="number" id="editResetDay" placeholder="每月几号 (1-31)" min="0" max="31" step="1">
-            </div>
-            <div class="modal-actions">
-                <button class="btn btn-outline" id="editCancelBtn" data-i18n="btn.cancel">取消</button>
-                <button class="btn btn-primary" id="editSaveBtn" data-i18n="btn.save">保存</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- 修改密码模态框 -->
-    <div class="modal-overlay" id="passwordModal">
-        <div class="modal-card">
-            <h3>
-                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-                    <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-                </svg>
-                <span data-i18n="pwd.title">修改密码</span>
-            </h3>
-            <div class="form-group" style="margin-bottom:14px">
-                <label>当前密码</label>
-                <input type="password" id="oldPassword" placeholder="请输入当前密码">
-            </div>
-            <div class="form-group" style="margin-bottom:14px">
-                <label>新密码</label>
-                <input type="password" id="newPassword" placeholder="请输入新密码">
-            </div>
-            <div class="form-group" style="margin-bottom:0">
-                <label>确认新密码</label>
-                <input type="password" id="confirmPassword" placeholder="再次输入新密码">
-            </div>
-            <div class="modal-actions">
-                <button class="btn btn-outline" id="pwdCancelBtn" data-i18n="btn.cancel">取消</button>
-                <button class="btn btn-primary" id="pwdSaveBtn" data-i18n="pwd.confirm">确认修改</button>
+            <div class="form-grid">
+                <div class="field">
+                    <label for="editLocalPort" data-i18n="add.localPort">本机端口</label>
+                    <input type="number" id="editLocalPort" min="1" max="65535">
+                </div>
+                <div class="field">
+                    <label for="editRemoteAddr" data-i18n="rules.targetAddr">目标地址</label>
+                    <input type="text" id="editRemoteAddr">
+                </div>
+                <div class="field">
+                    <label for="editRemotePort" data-i18n="add.targetPort">目标端口</label>
+                    <input type="number" id="editRemotePort" min="1" max="65535">
+                </div>
+                <div class="field">
+                    <label for="editRuleNote" data-i18n="add.note">名称 / 备注</label>
+                    <input type="text" id="editRuleNote">
+                </div>
+                <div class="field">
+                    <label for="editRuleGroup" data-i18n="add.group">分组（留空清除）</label>
+                    <input type="text" id="editRuleGroup" list="groupSuggestions" maxlength="32">
+                </div>
+                <div class="field">
+                    <label for="editQuotaGB" data-i18n="add.quota">月配额 GB</label>
+                    <input type="number" id="editQuotaGB" min="0" step="0.5">
+                </div>
+                <div class="field">
+                    <label for="editResetDay" data-i18n="add.resetDay">账期重置日</label>
+                    <input type="number" id="editResetDay" min="0" max="31" step="1">
+                </div>
             </div>
         </div>
+        <div class="modal-foot">
+            <button class="btn btn-ghost" data-close="editRuleModal" type="button"><span class="lbl" data-i18n="btn.cancel">取消</span></button>
+            <button class="btn btn-primary" id="editSaveBtn" type="button">
+                <span class="lbl" data-i18n="btn.save">保存更改</span>
+                <span class="arr" aria-hidden="true">&rarr;</span>
+            </button>
+        </div>
     </div>
+</div>
 
-    <script src="/static/app.js"></script>
+<!-- ============================================================
+     弹窗 3: 添加 Realm 规则
+     ============================================================ -->
+<div class="overlay" id="addRealmModal" role="dialog" aria-modal="true">
+    <div class="modal">
+        <div class="modal-head">
+            <div>
+                <div class="eyebrow">REALM TUNNEL:</div>
+                <h3 data-i18n="realm.addTitle">添加 Realm 规则</h3>
+            </div>
+            <button class="icon-btn" data-close="addRealmModal" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="form-grid">
+                <div class="field">
+                    <label for="realmListenPort" data-i18n="realm.listenPort">监听端口</label>
+                    <input type="number" id="realmListenPort" placeholder="如: 2222" min="1" max="65535">
+                </div>
+                <div class="field">
+                    <label for="realmNetwork" data-i18n="realm.network">协议</label>
+                    <select id="realmNetwork">
+                        <option value="tcp+udp">TCP + UDP</option>
+                        <option value="tcp">TCP</option>
+                        <option value="udp">UDP</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="realmRemoteAddr" data-i18n="rules.targetAddr">目标地址</label>
+                    <input type="text" id="realmRemoteAddr" placeholder="如: 6.6.6.6">
+                </div>
+                <div class="field">
+                    <label for="realmRemotePort" data-i18n="add.targetPort">目标端口</label>
+                    <input type="number" id="realmRemotePort" placeholder="如: 6666" min="1" max="65535">
+                </div>
+                <div class="field full">
+                    <label for="realmNote" data-i18n="realm.note">备注（可选）</label>
+                    <input type="text" id="realmNote" placeholder="如: 落地机 A">
+                </div>
+            </div>
+        </div>
+        <div class="modal-foot">
+            <button class="btn btn-ghost" data-close="addRealmModal" type="button"><span class="lbl" data-i18n="btn.cancel">取消</span></button>
+            <button class="btn btn-primary" id="addRealmRuleBtn" type="button">
+                <span class="lbl" data-i18n="add.submit">添加规则</span>
+                <span class="arr" aria-hidden="true">&rarr;</span>
+            </button>
+        </div>
+    </div>
+</div>
+
+<!-- ============================================================
+     弹窗 4: 添加监控节点
+     ============================================================ -->
+<div class="overlay" id="addNodeModal" role="dialog" aria-modal="true">
+    <div class="modal">
+        <div class="modal-head">
+            <div>
+                <div class="eyebrow">MONITOR NODE:</div>
+                <h3 data-i18n="nodeManage.addTitle">添加监控节点</h3>
+            </div>
+            <button class="icon-btn" data-close="addNodeModal" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="form-grid">
+                <div class="field full">
+                    <label for="nodeManageName" data-i18n="nodeManage.name">节点名称</label>
+                    <input type="text" id="nodeManageName" placeholder="如: 东京中转">
+                </div>
+                <div class="field full">
+                    <label for="nodeManageURL" data-i18n="nodeManage.url">节点地址</label>
+                    <input type="text" id="nodeManageURL" placeholder="如: https://1.2.3.4:3456">
+                </div>
+                <div class="field full">
+                    <label for="nodeManageToken" data-i18n="nodeManage.token">Metrics Token</label>
+                    <input type="text" id="nodeManageToken" placeholder="被控端 Token">
+                </div>
+            </div>
+        </div>
+        <div class="modal-foot">
+            <button class="btn btn-ghost" data-close="addNodeModal" type="button"><span class="lbl" data-i18n="btn.cancel">取消</span></button>
+            <button class="btn btn-primary" id="addNodeBtn" type="button">
+                <span class="lbl" data-i18n="nodeManage.add">添加节点</span>
+                <span class="arr" aria-hidden="true">&rarr;</span>
+            </button>
+        </div>
+    </div>
+</div>
+
+<!-- ============================================================
+     弹窗 5: 远程节点配置编辑 (Xray Reality / Shadowsocks)
+     ============================================================ -->
+<div class="overlay" id="remoteNodeModal" role="dialog" aria-modal="true">
+    <div class="modal">
+        <div class="modal-head">
+            <div>
+                <div class="eyebrow">REMOTE CONFIG:</div>
+                <h3 id="remoteNodeModalTitle">编辑远程节点配置</h3>
+            </div>
+            <button class="icon-btn" data-close="remoteNodeModal" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+            <input type="hidden" id="remoteNodeId">
+            <input type="hidden" id="remoteNodeType" value="xray">
+            <div class="field" style="margin-bottom:14px">
+                <label for="remoteNodeTypeSelect" data-i18n="remote.protoType">协议类型</label>
+                <select id="remoteNodeTypeSelect">
+                    <option value="xray">Xray Reality (VLESS)</option>
+                    <option value="ss">Shadowsocks</option>
+                </select>
+            </div>
+            <div id="remoteXrayFields" class="form-grid">
+                <div class="field full">
+                    <label for="remoteXraySNI">SNI (伪装域名)</label>
+                    <input type="text" id="remoteXraySNI" placeholder="www.microsoft.com">
+                </div>
+                <div class="field full">
+                    <label for="remoteXrayDest">Dest (回落 host:port)</label>
+                    <input type="text" id="remoteXrayDest" placeholder="www.microsoft.com:443">
+                </div>
+                <div class="field">
+                    <label for="remoteXrayPort" data-i18n="remote.port">端口</label>
+                    <input type="number" id="remoteXrayPort" placeholder="443" min="1" max="65535">
+                </div>
+                <div class="field">
+                    <label for="remoteXrayShortID">Short ID</label>
+                    <input type="text" id="remoteXrayShortID" placeholder="88">
+                </div>
+                <div class="field">
+                    <label for="remoteXrayFingerprint">Fingerprint</label>
+                    <select id="remoteXrayFingerprint">
+                        <option value="">不修改</option>
+                        <option value="chrome">chrome</option>
+                        <option value="firefox">firefox</option>
+                        <option value="safari">safari</option>
+                        <option value="ios">ios</option>
+                        <option value="android">android</option>
+                        <option value="edge">edge</option>
+                        <option value="360">360</option>
+                        <option value="qq">qq</option>
+                        <option value="random">random</option>
+                        <option value="randomized">randomized</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="remoteXraySpiderX">SpiderX</label>
+                    <input type="text" id="remoteXraySpiderX" placeholder="/">
+                </div>
+            </div>
+            <div id="remoteSsFields" class="form-grid" hidden>
+                <div class="field">
+                    <label for="remoteSsPort" data-i18n="remote.port">端口</label>
+                    <input type="number" id="remoteSsPort" placeholder="8388" min="1" max="65535">
+                </div>
+                <div class="field">
+                    <label for="remoteSsMethod" data-i18n="remote.method">加密方式</label>
+                    <select id="remoteSsMethod">
+                        <option value="">不修改</option>
+                        <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
+                        <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
+                        <option value="aes-128-gcm">aes-128-gcm</option>
+                        <option value="aes-256-gcm">aes-256-gcm</option>
+                        <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
+                    </select>
+                </div>
+                <div class="field full">
+                    <label for="remoteSsPassword" data-i18n="remote.password">新密码（留空不修改）</label>
+                    <input type="text" id="remoteSsPassword" placeholder="留空不修改">
+                </div>
+            </div>
+            <p class="hint" style="margin-top:12px" data-i18n="remote.hint">留空的字段不会被修改。提交后会自动重启对应服务。</p>
+        </div>
+        <div class="modal-foot">
+            <button class="btn btn-ghost" data-close="remoteNodeModal" type="button"><span class="lbl" data-i18n="btn.cancel">取消</span></button>
+            <button class="btn btn-primary" id="submitRemoteNodeModal" type="button">
+                <span class="lbl" data-i18n="remote.submit">保存并重启</span>
+                <span class="arr" aria-hidden="true">&rarr;</span>
+            </button>
+        </div>
+    </div>
+</div>
+
+<!-- ============================================================
+     弹窗 6: 修改密码
+     ============================================================ -->
+<div class="overlay" id="passwordModal" role="dialog" aria-modal="true">
+    <div class="modal">
+        <div class="modal-head">
+            <div>
+                <div class="eyebrow">SECURITY:</div>
+                <h3 data-i18n="pwd.title">修改密码</h3>
+            </div>
+            <button class="icon-btn" data-close="passwordModal" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="form-grid">
+                <div class="field full">
+                    <label for="oldPassword" data-i18n="pwd.old">当前密码</label>
+                    <input type="password" id="oldPassword" autocomplete="current-password">
+                </div>
+                <div class="field full">
+                    <label for="newPassword" data-i18n="pwd.new">新密码（至少 8 位）</label>
+                    <input type="password" id="newPassword" autocomplete="new-password">
+                </div>
+                <div class="field full">
+                    <label for="confirmPassword" data-i18n="pwd.confirmLabel">确认新密码</label>
+                    <input type="password" id="confirmPassword" autocomplete="new-password">
+                </div>
+            </div>
+        </div>
+        <div class="modal-foot">
+            <button class="btn btn-ghost" data-close="passwordModal" type="button"><span class="lbl" data-i18n="btn.cancel">取消</span></button>
+            <button class="btn btn-primary" id="pwdSaveBtn" type="button">
+                <span class="lbl" id="pwdSaveText" data-i18n="pwd.confirm">确认修改</span>
+                <span class="arr" aria-hidden="true">&rarr;</span>
+            </button>
+        </div>
+    </div>
+</div>
+
+<!-- 图表悬停提示 -->
+<div class="chart-tip" id="chartTip" hidden></div>
+
+<script src="/static/app.js"></script>
 </body>
 </html>

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # ============================================================
-#  nftables & Realm 一键端口转发管理脚本 (v2.0.0)
+#  nftables & Realm 一键端口转发管理脚本 (v2.1.0)
 #  基于 nftables inet 表 + ct mark 隔离，支持 IPv4/IPv6 双栈转发
 # ============================================================
 set -euo pipefail
 
-sh_ver="2.0.0"
-panel_ver="v2.0.0"
+sh_ver="2.1.0"
+panel_ver="v2.1.0"
 GITHUB_REPO="${GITHUB_REPO:-wsuming97/nftnode}"
 
 SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
@@ -344,21 +344,40 @@ HEADER
         type filter hook forward priority 0; policy accept;
 MID
 
-        # 第二遍：forward 链按 ct mark 精准计费（启用）与主动阻断（禁用/超额）
-        while IFS=$'\x1f' read -r lport enabled; do
+        # 第二遍：forward 链与 web/internal/nft/render.go 严格对齐：
+        # 启用规则按 ct direction 拆分上下行计费；手动暂停输出 paused_<port> drop（立即阻断既有会话）；
+        # 超额/其他禁用输出 blocked_<port> drop；未解析域名与 prerouting 保持一致跳过。
+        while IFS=$'\x1f' read -r lport raddr enabled disabled_reason resolved_ip; do
             [[ -z "$lport" ]] && continue
             validate_port "$lport" || continue
             local mark
             mark="$(printf '0x%08x' $((0x10000 + 10#$lport)))"
             if [[ "$enabled" == "false" ]]; then
-                printf '        ct mark %s drop comment "blocked_%s"\n' "$mark" "$lport"
-            else
-                printf '        ct mark %s counter comment "fwd_%s"\n' "$mark" "$lport"
+                if [[ "$disabled_reason" == "manual" ]]; then
+                    printf '        ct mark %s drop comment "paused_%s"\n' "$mark" "$lport"
+                else
+                    printf '        ct mark %s drop comment "blocked_%s"\n' "$mark" "$lport"
+                fi
+                continue
             fi
+            local fwd_target_ip="${raddr#[}"
+            fwd_target_ip="${fwd_target_ip%]}"
+            if ! validate_ipv4 "$fwd_target_ip" && ! validate_ipv6 "$fwd_target_ip"; then
+                local fwd_cached="${resolved_ip#[}"
+                fwd_cached="${fwd_cached%]}"
+                if ! validate_ipv4 "$fwd_cached" && ! validate_ipv6 "$fwd_cached"; then
+                    continue
+                fi
+            fi
+            printf '        ct mark %s ct direction original counter comment "fwd_%s:up"\n' "$mark" "$lport"
+            printf '        ct mark %s ct direction reply counter comment "fwd_%s:down"\n' "$mark" "$lport"
         done < <(
             jq -r '.[] | [
                 (.local_port // "" | tostring),
-                (if .enabled == false then "false" else "true" end)
+                (.remote_addr // "" | tostring),
+                (if .enabled == false then "false" else "true" end),
+                (.disabled_reason // "" | tostring),
+                (.last_resolved_ip // "" | tostring)
             ] | join("\u001f")' "$rules_snap"
         )
 
@@ -583,25 +602,33 @@ view_rules() {
         log_warn "当前无转发规则"
     else
         echo ""
-        echo "========================================================================"
-        printf "  ${CYAN}%-4s %-10s %-24s %-8s %-8s %-14s${PLAIN}\n" "序号" "本机端口" "目标地址" "目标端口" "状态" "备注"
-        echo "------------------------------------------------------------------------"
+        echo "================================================================================"
+        printf "  ${CYAN}%-4s %-10s %-24s %-8s %-8s %-12s %-14s${PLAIN}\n" "序号" "本机端口" "目标地址" "目标端口" "状态" "分组" "备注"
+        echo "--------------------------------------------------------------------------------"
         local idx=0
-        while IFS=$'\x1f' read -r lp ra rp en rn; do
+        while IFS=$'\x1f' read -r lp ra rp en dr rg rn; do
             idx=$((idx + 1))
-            local st="启用"
-            [[ "$en" == "false" ]] && st="禁用"
-            printf "  ${GREEN}%-4s${PLAIN} %-10s %-24s %-8s %-8s %-14s\n" "$idx" "$lp" "$ra" "$rp" "$st" "${rn:--}"
+            local st="运行中"
+            if [[ "$en" == "false" ]]; then
+                case "$dr" in
+                    manual) st="已暂停" ;;
+                    quota)  st="已超额" ;;
+                    *)      st="已禁用" ;;
+                esac
+            fi
+            printf "  ${GREEN}%-4s${PLAIN} %-10s %-24s %-8s %-8s %-12s %-14s\n" "$idx" "$lp" "$ra" "$rp" "$st" "${rg:--}" "${rn:--}"
         done < <(
             jq -r '.[] | [
                 (.local_port // "" | tostring),
                 (.remote_addr // "" | tostring),
                 (.remote_port // "" | tostring),
                 (if .enabled == false then "false" else "true" end),
-                (.note // "-" | tostring | gsub("[\r\n\u001f]"; " "))
+                (.disabled_reason // "" | tostring),
+                (if (.group // "" | tostring) == "" then "-" else (.group | tostring | gsub("[\r\n\u001f]"; " ")) end),
+                (if (.note // "" | tostring) == "" then "-" else (.note | tostring | gsub("[\r\n\u001f]"; " ")) end)
             ] | join("\u001f")' "$RULES_FILE"
         )
-        echo "========================================================================"
+        echo "================================================================================"
     fi
     echo ""
     printf '%b当前 inet nft_forward 规则表:%b\n' "$CYAN" "$PLAIN"

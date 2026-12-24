@@ -2,6 +2,7 @@ package nft
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -47,6 +48,7 @@ func TestRenderConfigCTMarkIsolationAndSanitization(t *testing.T) {
 		{ID: "r2", LocalPort: "10002", RemoteAddr: "1.2.3.4", RemotePort: "443", Note: "hk_2", Enabled: true},
 		{ID: "r3", LocalPort: "10003", RemoteAddr: "[2001:db8::1]", RemotePort: "8443", Note: "v6", Enabled: true},
 		{ID: "r4", LocalPort: "10004", RemoteAddr: "1.2.3.4", RemotePort: "443", Note: "blocked", Enabled: false, DisabledReason: "quota"},
+		{ID: "r4m", LocalPort: "10006", RemoteAddr: "1.2.3.4", RemotePort: "443", Note: "paused", Enabled: false, DisabledReason: "manual"},
 		{ID: "r5", LocalPort: "10005", RemoteAddr: "bad.domain\ntcp dport 9 accept", RemotePort: "443", Enabled: true},
 	}
 
@@ -56,19 +58,38 @@ func TestRenderConfigCTMarkIsolationAndSanitization(t *testing.T) {
 	mark2, _ := RuleMark("10002")
 	mark3, _ := RuleMark("10003")
 	mark4, _ := RuleMark("10004")
+	markPaused, _ := RuleMark("10006")
 
 	mustContain := []string{
 		fmt.Sprintf(`meta nfproto ipv4 tcp dport 10001 ct mark set %s dnat ip to 1.2.3.4:443 comment "fwd_10001:hk_1bad"`, mark1),
 		fmt.Sprintf(`meta nfproto ipv4 tcp dport 10002 ct mark set %s dnat ip to 1.2.3.4:443 comment "fwd_10002:hk_2"`, mark2),
 		fmt.Sprintf(`meta nfproto ipv6 tcp dport 10003 ct mark set %s dnat ip6 to [2001:db8::1]:8443 comment "fwd_10003:v6"`, mark3),
-		fmt.Sprintf(`ct mark %s counter comment "fwd_10001"`, mark1),
-		fmt.Sprintf(`ct mark %s counter comment "fwd_10002"`, mark2),
+		fmt.Sprintf(`ct mark %s ct direction original counter comment "fwd_10001:up"`, mark1),
+		fmt.Sprintf(`ct mark %s ct direction reply counter comment "fwd_10001:down"`, mark1),
+		fmt.Sprintf(`ct mark %s ct direction original counter comment "fwd_10002:up"`, mark2),
+		fmt.Sprintf(`ct mark %s ct direction reply counter comment "fwd_10002:down"`, mark2),
 		fmt.Sprintf(`ct mark %s drop comment "blocked_10004"`, mark4),
+		fmt.Sprintf(`ct mark %s drop comment "paused_10006"`, markPaused),
 		`ct mark & 0xffff0000 == 0x00010000 masquerade`,
 	}
 	for _, want := range mustContain {
 		if !strings.Contains(out, want) {
 			t.Errorf("rendered nftables config missing:\n  %s\nfull output:\n%s", want, out)
+		}
+	}
+	preroutingSection := ""
+	if idx := strings.Index(out, "chain prerouting"); idx >= 0 {
+		rest := out[idx:]
+		if end := strings.Index(rest, "chain forward"); end >= 0 {
+			preroutingSection = rest[:end]
+		}
+	}
+	if strings.Contains(preroutingSection, markPaused) || strings.Contains(preroutingSection, "10006") {
+		t.Errorf("manually paused rule must NOT appear in prerouting chain:\n%s", preroutingSection)
+	}
+	for _, forbidden := range []string{`fwd_10006:up`, `fwd_10006:down`, `blocked_10006`} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("manually paused rule must NOT emit %q:\n%s", forbidden, out)
 		}
 	}
 	if strings.Contains(out, "flowtable") {
@@ -334,4 +355,188 @@ func TestApplyFailureAndReloadCounterStateMachine(t *testing.T) {
 			t.Fatalf("after rollback, repeated failed ApplyCurrent double-counted: got %d, want 250", got)
 		}
 	})
+}
+
+func TestParseDirectionalCountersAndReconcileUpDown(t *testing.T) {
+	const upExact uint64 = 9007199254740993
+	const downExact uint64 = 123456789012345
+	raw := []byte(fmt.Sprintf(`{"nftables":[
+		{"rule":{"chain":"prerouting","comment":"fwd_2222:up","expr":[{"counter":{"bytes":999}}]}},
+		{"rule":{"chain":"forward","comment":"fwd_2222:up","expr":[{"counter":{"bytes":%d}}]}},
+		{"rule":{"chain":"forward","comment":"fwd_2222:down","expr":[{"counter":{"bytes":%d}}]}},
+		{"rule":{"chain":"forward","comment":"fwd_2223","expr":[{"counter":{"bytes":777}}]}}
+	]}`, upExact, downExact))
+
+	dir := ParseDirectionalCounters(raw)
+	if !dir["2222"].HasDir || dir["2222"].Up != upExact || dir["2222"].Down != downExact || dir["2222"].Total != upExact+downExact {
+		t.Fatalf("unexpected directional counters for 2222: %+v", dir["2222"])
+	}
+	if dir["2223"].HasDir || dir["2223"].Total != 777 || dir["2223"].Up != 0 || dir["2223"].Down != 0 {
+		t.Fatalf("unexpected legacy counters for 2223: %+v", dir["2223"])
+	}
+	totals := ParseCounters(raw)
+	if totals["2222"] != upExact+downExact || totals["2223"] != 777 {
+		t.Fatalf("ParseCounters mismatch: %+v", totals)
+	}
+
+	dirTmp := t.TempDir()
+	mgr := NewManager(filepath.Join(dirTmp, "nft.conf"), filepath.Join(dirTmp, "rules.json"), &fakeRunner{}, nil)
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	mgr.SetNowFunc(func() time.Time { return now })
+	if err := mgr.Load(); err != nil {
+		t.Fatal(err)
+	}
+	rule, err := mgr.AddRule(context.Background(), RuleInput{
+		LocalPort: "2222", RemoteAddr: "1.2.3.4", RemotePort: "443", ResetDay: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hookCalls int
+	var hookTotal uint64
+	mgr.SetTrafficDeltaHook(func(_ time.Time, perRule map[string]uint64) {
+		hookCalls++
+		hookTotal += perRule[rule.ID]
+	})
+
+	// Tick 1: up=300, down=700 -> total=1000
+	mgr.ReconcileCycleDirectional(context.Background(), map[string]RuleCounter{
+		"2222": {Total: 1000, Up: 300, Down: 700, HasDir: true},
+	}, nil, false)
+	s := mgr.Snapshot()[0]
+	if s.UsedBytes != 1000 || s.BytesUp != 300 || s.BytesDown != 700 {
+		t.Fatalf("after tick 1: used=%d up=%d down=%d", s.UsedBytes, s.BytesUp, s.BytesDown)
+	}
+	if hookCalls != 1 || hookTotal != 1000 {
+		t.Fatalf("hook after tick 1: calls=%d total=%d", hookCalls, hookTotal)
+	}
+
+	// Tick 2: external counter drop (cur < prev) -> hourly hook must treat negative delta as 0!
+	mgr.ReconcileCycleDirectional(context.Background(), map[string]RuleCounter{
+		"2222": {Total: 120, Up: 40, Down: 80, HasDir: true},
+	}, nil, false)
+	if hookCalls != 1 || hookTotal != 1000 {
+		t.Fatalf("hourly hook should ignore counter reset drop, got calls=%d total=%d", hookCalls, hookTotal)
+	}
+
+	// Billing reset on May 2 clears UsedBytes, BytesUp, BytesDown.
+	now = time.Date(2026, 5, 2, 0, 5, 0, 0, time.UTC)
+	mgr.ReconcileCycleDirectional(context.Background(), map[string]RuleCounter{}, nil, false)
+	s = mgr.Snapshot()[0]
+	if s.UsedBytes != 0 || s.BytesUp != 0 || s.BytesDown != 0 {
+		t.Fatalf("billing reset must zero used/up/down: %+v", s)
+	}
+}
+
+func TestSetRuleEnabledManualVsQuotaAndGroup(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(filepath.Join(dir, "nft.conf"), filepath.Join(dir, "rules.json"), &fakeRunner{}, nil)
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	mgr.SetNowFunc(func() time.Time { return now })
+	if err := mgr.Load(); err != nil {
+		t.Fatal(err)
+	}
+
+	grp := "  香港节点-01 "
+	rule, err := mgr.AddRule(context.Background(), RuleInput{
+		LocalPort: "4444", RemoteAddr: "1.2.3.4", RemotePort: "443", Group: &grp, QuotaGB: 1, ResetDay: 2,
+	})
+	if err != nil {
+		t.Fatalf("AddRule with group: %v", err)
+	}
+	if rule.Group != "香港节点-01" {
+		t.Fatalf("expected trimmed group '香港节点-01', got %q", rule.Group)
+	}
+
+	// Invalid group rejected.
+	badGrp := "bad<script>"
+	if _, err := mgr.AddRule(context.Background(), RuleInput{
+		LocalPort: "4445", RemoteAddr: "1.2.3.4", RemotePort: "443", Group: &badGrp,
+	}); err == nil {
+		t.Fatal("expected invalid group rejected")
+	}
+
+	// UpdateRule with nil Group preserves existing group; empty string clears it.
+	if err := mgr.UpdateRule(context.Background(), rule.ID, RuleInput{
+		LocalPort: "4444", RemoteAddr: "1.2.3.4", RemotePort: "443", Note: "updated", QuotaGB: 1, ResetDay: 2,
+	}); err != nil {
+		t.Fatalf("UpdateRule nil group: %v", err)
+	}
+	if got := mgr.Snapshot()[0].Group; got != "香港节点-01" {
+		t.Fatalf("UpdateRule with nil Group overwrote group: %q", got)
+	}
+	emptyGrp := ""
+	if err := mgr.UpdateRule(context.Background(), rule.ID, RuleInput{
+		LocalPort: "4444", RemoteAddr: "1.2.3.4", RemotePort: "443", Group: &emptyGrp, QuotaGB: 1, ResetDay: 2,
+	}); err != nil {
+		t.Fatalf("UpdateRule empty group: %v", err)
+	}
+	if got := mgr.Snapshot()[0].Group; got != "" {
+		t.Fatalf("UpdateRule with empty Group did not clear group: %q", got)
+	}
+
+	// Manual pause sets disabled_reason=manual and does NOT get resurrected by billing reset or ResetRuleUsage.
+	paused, err := mgr.SetRuleEnabled(context.Background(), rule.ID, false)
+	if err != nil || paused.Enabled || paused.DisabledReason != "manual" {
+		t.Fatalf("SetRuleEnabled(false) unexpected: rule=%+v err=%v", paused, err)
+	}
+	now = time.Date(2026, 5, 2, 1, 0, 0, 0, time.UTC)
+	mgr.ReconcileCycle(context.Background(), map[string]uint64{}, nil, false)
+	if mgr.Snapshot()[0].Enabled || mgr.Snapshot()[0].DisabledReason != "manual" {
+		t.Fatalf("billing reset resurrected manually paused rule: %+v", mgr.Snapshot()[0])
+	}
+	if err := mgr.ResetRuleUsage(context.Background(), rule.ID); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.Snapshot()[0].Enabled || mgr.Snapshot()[0].DisabledReason != "manual" {
+		t.Fatalf("ResetRuleUsage resurrected manually paused rule: %+v", mgr.Snapshot()[0])
+	}
+
+	// Manual re-enable succeeds when under quota.
+	resumed, err := mgr.SetRuleEnabled(context.Background(), rule.ID, true)
+	if err != nil || !resumed.Enabled || resumed.DisabledReason != "" {
+		t.Fatalf("SetRuleEnabled(true) unexpected: rule=%+v err=%v", resumed, err)
+	}
+
+	// Exceed quota -> disabled_reason=quota; SetRuleEnabled(true) must fail with ErrQuotaExceeded!
+	mgr.ReconcileCycle(context.Background(), map[string]uint64{"4444": 2 * 1024 * 1024 * 1024}, nil, false)
+	if mgr.Snapshot()[0].Enabled || mgr.Snapshot()[0].DisabledReason != "quota" {
+		t.Fatalf("expected quota cutoff, got %+v", mgr.Snapshot()[0])
+	}
+	if _, err := mgr.SetRuleEnabled(context.Background(), rule.ID, true); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded when enabling over-quota rule, got %v", err)
+	}
+	// ResetRuleUsage re-enables a quota-blocked rule cleanly.
+	if err := mgr.ResetRuleUsage(context.Background(), rule.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.Snapshot()[0].Enabled || mgr.Snapshot()[0].DisabledReason != "" {
+		t.Fatalf("ResetRuleUsage did not recover quota-blocked rule: %+v", mgr.Snapshot()[0])
+	}
+}
+
+// TestHelperRenderRulesJSON is invoked by CI to cross-check Go RenderConfig output
+// against nft-forward.sh on identical rules.json without violating Go's internal package rule.
+func TestHelperRenderRulesJSON(t *testing.T) {
+	inPath := os.Getenv("NFT_TEST_RENDER_INPUT")
+	if inPath == "" {
+		t.Skip("helper test: set NFT_TEST_RENDER_INPUT to execute")
+	}
+	raw, err := os.ReadFile(inPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", inPath, err)
+	}
+	var rules []ForwardRule
+	if err := json.Unmarshal(raw, &rules); err != nil {
+		t.Fatalf("unmarshal %s: %v", inPath, err)
+	}
+	out := RenderConfig(rules)
+	if outPath := os.Getenv("NFT_TEST_RENDER_OUTPUT"); outPath != "" {
+		if err := os.WriteFile(outPath, out, 0600); err != nil {
+			t.Fatalf("write %s: %v", outPath, err)
+		}
+		return
+	}
+	fmt.Print(string(out))
 }

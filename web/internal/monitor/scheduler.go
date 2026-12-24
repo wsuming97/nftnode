@@ -104,9 +104,9 @@ func (s *Scheduler) RunOnce(ctx context.Context) {
 	forwardBlocked := s.checkForwardBlocked(ctx)
 	snap := s.nftMgr.Snapshot()
 	reachMap := s.probeTargets(ctx, snap)
-	counterMap := nft.ParseCounters(out)
+	counterMap := nft.ParseDirectionalCounters(out)
 
-	outcome := s.nftMgr.ReconcileCycle(ctx, counterMap, reachMap, forwardBlocked)
+	outcome := s.nftMgr.ReconcileCycleDirectional(ctx, counterMap, reachMap, forwardBlocked)
 
 	if outcome.ApplyErr == nil && len(outcome.QuotaAlerts) > 0 && s.cfgMgr.TelegramSnapshot().AlertQuota {
 		s.tg.Enqueue(notify.FormatQuotaAlert(outcome.QuotaAlerts))
