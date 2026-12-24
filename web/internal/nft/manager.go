@@ -563,15 +563,25 @@ func computeCounterDelta(cur, prev RuleCounter) (usedDelta, upDelta, downDelta, 
 // sampled snapshot WITHOUT clearing lastCounterSnap; the snapshot is cleared ONLY after
 // writeAndLoadNft succeeds and resets kernel counters to 0.
 func (m *Manager) sampleAndMergeCounters(ctx context.Context) {
+	now, hourlyDeltas, hook := m.sampleAndMergeCountersDeferred(ctx)
+	if hook != nil && len(hourlyDeltas) > 0 {
+		hook(now, hourlyDeltas)
+	}
+}
+
+// sampleAndMergeCountersDeferred reads current forward-chain counters and merges deltas into
+// memory WITHOUT invoking the hourly traffic hook, allowing transactional callers (like
+// FlushCounters) to fire the hook only after rules.json is durably persisted.
+func (m *Manager) sampleAndMergeCountersDeferred(ctx context.Context) (time.Time, map[string]uint64, func(time.Time, map[string]uint64)) {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	out, err := m.runner.Output(cctx, "nft", "-j", "list", "chain", "inet", "nft_forward", "forward")
 	if err != nil {
-		return
+		return time.Time{}, nil, nil
 	}
 	counterMap := ParseDirectionalCounters(out)
 	if len(counterMap) == 0 {
-		return
+		return time.Time{}, nil, nil
 	}
 	m.rulesMu.Lock()
 	now := m.nowFn()
@@ -605,32 +615,49 @@ func (m *Manager) sampleAndMergeCounters(ctx context.Context) {
 		}
 	}
 	m.rulesMu.Unlock()
-
-	if hook != nil && len(hourlyDeltas) > 0 {
-		hook(now, hourlyDeltas)
-	}
+	return now, hourlyDeltas, hook
 }
 
-// FlushCounters samples current kernel counters and persists rules.json + counter_snap.json
-// consistently via two-phase commit without reloading nftables.
+// FlushCounters samples current kernel counters, persists rules.json + counter_snap.json
+// consistently via two-phase commit without reloading nftables, and invokes the hourly
+// traffic hook ONLY after rules.json has been durably written.
 func (m *Manager) FlushCounters(ctx context.Context) error {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
-	m.sampleAndMergeCounters(ctx)
+	m.rulesMu.Lock()
+	backupRules := copyRules(m.rules)
+	prevSnap := cloneCounterMap(m.lastCounterSnap)
+	prevDirty := m.dirty
+	prevSnapLoaded := m.snapLoaded
+	m.rulesMu.Unlock()
+
+	now, hourlyDeltas, hook := m.sampleAndMergeCountersDeferred(ctx)
 
 	m.rulesMu.Lock()
-	defer m.rulesMu.Unlock()
-
 	if m.dirty {
-		_, err := m.persistRulesAndSnapLocked(m.lastCounterSnap)
+		rulesCommitted, err := m.persistRulesAndSnapLocked(m.lastCounterSnap)
+		if err != nil && !rulesCommitted {
+			m.rules = backupRules
+			m.lastCounterSnap = prevSnap
+			m.dirty = prevDirty
+			m.snapLoaded = prevSnapLoaded
+			m.rulesMu.Unlock()
+			return err
+		}
+		m.rulesMu.Unlock()
+		if hook != nil && len(hourlyDeltas) > 0 {
+			hook(now, hourlyDeltas)
+		}
 		return err
 	}
+	var err error
 	if len(m.lastCounterSnap) > 0 || !m.snapLoaded {
 		m.snapLoaded = true
-		return m.saveCommittedSnapLocked(m.lastCounterSnap)
+		err = m.saveCommittedSnapLocked(m.lastCounterSnap)
 	}
-	return nil
+	m.rulesMu.Unlock()
+	return err
 }
 
 // ClearCounterSnap zeroes and persists the counter baseline after the nft_forward table is deleted.
@@ -1262,11 +1289,18 @@ func (m *Manager) UpdateQuota(ctx context.Context, id string, quotaGB float64) e
 }
 
 func (m *Manager) rollback(ctx context.Context, backup []ForwardRule) {
+	m.rulesMu.RLock()
+	prevSnap := cloneCounterMap(m.lastCounterSnap)
+	m.rulesMu.RUnlock()
+	m.rollbackWithSnap(ctx, backup, prevSnap)
+}
+
+func (m *Manager) rollbackWithSnap(ctx context.Context, backup []ForwardRule, prevSnap map[string]RuleCounter) {
 	m.rulesMu.Lock()
 	m.rules = backup
 	m.rulesGen++
-	if err := m.saveRulesLocked(); err != nil {
-		log.Printf("[nft] 回滚保存 rules.json 失败: %v", err)
+	if rulesCommitted, err := m.persistRulesAndSnapLocked(prevSnap); err != nil {
+		log.Printf("[nft] 回滚保存 rules.json 与 counter_snap.json 失败 (rulesCommitted=%v): %v", rulesCommitted, err)
 	}
 	m.rulesMu.Unlock()
 	if err := m.writeAndLoadNft(ctx, backup); err == nil {
@@ -1318,6 +1352,7 @@ func (m *Manager) ReconcileCycleDirectional(ctx context.Context, counterMap map[
 
 	m.rulesMu.Lock()
 	backup := copyRules(m.rules)
+	prevSnap := cloneCounterMap(m.lastCounterSnap)
 	prevDirty := m.dirty
 	now := m.nowFn()
 	hook := m.onTrafficDelta
@@ -1420,19 +1455,22 @@ func (m *Manager) ReconcileCycleDirectional(ctx context.Context, counterMap map[
 
 	if changed {
 		m.rulesGen++
-		if err := m.saveRulesLocked(); err != nil {
+		rulesCommitted, perr := m.persistRulesAndSnapLocked(counterMap)
+		if perr != nil && !rulesCommitted {
 			m.rules = backup
+			m.dirty = prevDirty
+			m.rulesGen--
 			m.rulesMu.Unlock()
-			outcome.ApplyErr = err
+			outcome.ApplyErr = perr
 			return outcome
 		}
 		m.rulesMu.Unlock()
 
 		if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
 			log.Printf("[nft] 轮询应用规则失败，已回滚: %v", err)
-			m.rollback(ctx, backup)
+			m.rollbackWithSnap(ctx, backup, prevSnap)
 			outcome.ApplyErr = err
-			// Do NOT emit false quota alerts when apply failed and rolled back!
+			// Do NOT emit false quota alerts or hourly deltas when apply failed and rolled back!
 			return outcome
 		}
 

@@ -579,3 +579,380 @@ func TestCounterPersistenceConsistencyAndFaultInjection(t *testing.T) {
 		}
 	})
 }
+
+func TestFlushCountersCallbackOrderingAndFailureRollback(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 7, 2, 10, 0, 0, 0, time.UTC)
+
+	readSnapDoc := func(t *testing.T, dir string) CounterSnapState {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "counter_snap.json"))
+		if err != nil {
+			t.Fatalf("read counter_snap.json: %v", err)
+		}
+		var doc CounterSnapState
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal counter_snap.json: %v", err)
+		}
+		return doc
+	}
+
+	readDiskRules := func(t *testing.T, path string) []ForwardRule {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read rules.json: %v", err)
+		}
+		var list []ForwardRule
+		if err := json.Unmarshal(raw, &list); err != nil {
+			t.Fatalf("unmarshal rules.json: %v", err)
+		}
+		return list
+	}
+
+	setup := func(t *testing.T) (dir, nftConf, rulesPath string, runner *fakeRunner, mgr *Manager, calls *int, hourly *uint64) {
+		t.Helper()
+		dir = t.TempDir()
+		nftConf = filepath.Join(dir, "nft.conf")
+		rulesPath = filepath.Join(dir, "rules.json")
+		runner = &fakeRunner{}
+		var c int
+		var h uint64
+		calls = &c
+		hourly = &h
+		mgr = NewManager(nftConf, rulesPath, runner, nil)
+		mgr.SetNowFunc(func() time.Time { return baseNow })
+		mgr.SetTrafficDeltaHook(func(_ time.Time, perRule map[string]uint64) {
+			*calls++
+			for _, v := range perRule {
+				*hourly += v
+			}
+		})
+		if err := mgr.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.AddRule(ctx, RuleInput{LocalPort: "2222", RemoteAddr: "198.51.100.1", RemotePort: "443"}); err != nil {
+			t.Fatal(err)
+		}
+		// Seed baseline at 1000 (up=400, down=600)
+		if out := mgr.ReconcileCycleDirectional(ctx, map[string]RuleCounter{
+			"2222": {Total: 1000, Up: 400, Down: 600, HasDir: true},
+		}, nil, false); out.ApplyErr != nil {
+			t.Fatal(out.ApplyErr)
+		}
+		*calls = 0
+		*hourly = 0
+		return
+	}
+
+	t.Run("prepare_failure_suppresses_hourly_hook_and_rolls_back", func(t *testing.T) {
+		dir, _, rulesPath, runner, mgr, calls, hourly := setup(t)
+		runner.counterJSON = dirCounterJSON("2222", 600, 900)
+		mgr.persistStepHook = func(step string) error {
+			if step == "prepare" {
+				return errors.New("injected flush prepare failure")
+			}
+			return nil
+		}
+
+		if err := mgr.FlushCounters(ctx); err == nil {
+			t.Fatal("expected FlushCounters error on prepare failure")
+		}
+		if *calls != 0 || *hourly != 0 {
+			t.Fatalf("hourly hook must NOT fire before durable commit: calls=%d hourly=%d", *calls, *hourly)
+		}
+		if got := mgr.Snapshot()[0].UsedBytes; got != 1000 {
+			t.Fatalf("in-memory UsedBytes not rolled back: got %d, want 1000", got)
+		}
+		if got := readDiskRules(t, rulesPath)[0].UsedBytes; got != 1000 {
+			t.Fatalf("disk rules.json altered on failed prepare: got %d, want 1000", got)
+		}
+		if doc := readSnapDoc(t, dir); doc.State != "committed" || doc.Counters["2222"].Total != 1000 {
+			t.Fatalf("disk counter_snap.json altered on failed prepare: %+v", doc)
+		}
+
+		// Retry succeeds: hourly hook fires exactly once with delta=500
+		mgr.persistStepHook = nil
+		if err := mgr.FlushCounters(ctx); err != nil {
+			t.Fatalf("retry FlushCounters failed: %v", err)
+		}
+		if *calls != 1 || *hourly != 500 || mgr.Snapshot()[0].UsedBytes != 1500 {
+			t.Fatalf("retry mismatch: calls=%d hourly=%d used=%d (want 1/500/1500)", *calls, *hourly, mgr.Snapshot()[0].UsedBytes)
+		}
+	})
+
+	t.Run("rules_failure_suppresses_hourly_hook_and_reverts_pending", func(t *testing.T) {
+		dir, nftConf, rulesPath, runner, mgr, calls, hourly := setup(t)
+		runner.counterJSON = dirCounterJSON("2222", 650, 950)
+		mgr.persistStepHook = func(step string) error {
+			if step == "rules" {
+				return errors.New("injected flush rules write failure")
+			}
+			return nil
+		}
+
+		if err := mgr.FlushCounters(ctx); err == nil {
+			t.Fatal("expected FlushCounters error on rules failure")
+		}
+		if *calls != 0 || *hourly != 0 {
+			t.Fatalf("hourly hook must NOT fire when rules.json write fails: calls=%d hourly=%d", *calls, *hourly)
+		}
+		if got := mgr.Snapshot()[0].UsedBytes; got != 1000 {
+			t.Fatalf("in-memory UsedBytes not rolled back: got %d, want 1000", got)
+		}
+		if doc := readSnapDoc(t, dir); doc.State != "committed" || doc.Counters["2222"].Total != 1000 {
+			t.Fatalf("pending marker not reverted: %+v", doc)
+		}
+
+		// Restart with kernel at 1800 -> zero loss, zero dup
+		runner.counterJSON = dirCounterJSON("2222", 750, 1050)
+		mgr2 := NewManager(nftConf, rulesPath, runner, nil)
+		mgr2.SetNowFunc(func() time.Time { return baseNow.Add(time.Minute) })
+		if err := mgr2.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr2.ApplyCurrent(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if s := mgr2.Snapshot()[0]; s.UsedBytes != 1800 || s.BytesUp != 750 || s.BytesDown != 1050 {
+			t.Fatalf("restart after flush rules failure mismatch: %+v", s)
+		}
+	})
+
+	t.Run("commit_failure_fires_hook_once_and_heals_on_restart", func(t *testing.T) {
+		dir, nftConf, rulesPath, runner, mgr, calls, hourly := setup(t)
+		runner.counterJSON = dirCounterJSON("2222", 600, 900)
+		mgr.persistStepHook = func(step string) error {
+			if step == "commit" {
+				return errors.New("injected flush commit failure")
+			}
+			return nil
+		}
+
+		if err := mgr.FlushCounters(ctx); err == nil {
+			t.Fatal("expected FlushCounters error on commit failure")
+		}
+		if *calls != 1 || *hourly != 500 {
+			t.Fatalf("hourly hook should fire once when rules.json is already committed: calls=%d hourly=%d", *calls, *hourly)
+		}
+		if doc := readSnapDoc(t, dir); doc.State != "pending" {
+			t.Fatalf("expected pending marker kept on disk: %+v", doc)
+		}
+
+		// Restart auto rolls forward to 1500 and settles kernel 1800 cleanly
+		runner.counterJSON = dirCounterJSON("2222", 700, 1100)
+		mgr2 := NewManager(nftConf, rulesPath, runner, nil)
+		mgr2.SetNowFunc(func() time.Time { return baseNow.Add(time.Minute) })
+		if err := mgr2.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if doc := readSnapDoc(t, dir); doc.State != "committed" || doc.Counters["2222"].Total != 1500 {
+			t.Fatalf("restart did not roll forward: %+v", doc)
+		}
+		if err := mgr2.ApplyCurrent(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if s := mgr2.Snapshot()[0]; s.UsedBytes != 1800 || s.BytesUp != 700 || s.BytesDown != 1100 {
+			t.Fatalf("post-heal mismatch: %+v", s)
+		}
+	})
+}
+
+func TestReconcileChangedBranchPersistenceConsistency(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 7, 3, 10, 0, 0, 0, time.UTC)
+	const oneGB = 1024 * 1024 * 1024
+
+	readSnapDoc := func(t *testing.T, dir string) CounterSnapState {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "counter_snap.json"))
+		if err != nil {
+			t.Fatalf("read counter_snap.json: %v", err)
+		}
+		var doc CounterSnapState
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal counter_snap.json: %v", err)
+		}
+		return doc
+	}
+
+	readDiskRules := func(t *testing.T, path string) []ForwardRule {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read rules.json: %v", err)
+		}
+		var list []ForwardRule
+		if err := json.Unmarshal(raw, &list); err != nil {
+			t.Fatalf("unmarshal rules.json: %v", err)
+		}
+		return list
+	}
+
+	setup := func(t *testing.T) (dir, nftConf, rulesPath string, runner *fakeRunner, mgr *Manager, hourly *uint64) {
+		t.Helper()
+		dir = t.TempDir()
+		nftConf = filepath.Join(dir, "nft.conf")
+		rulesPath = filepath.Join(dir, "rules.json")
+		runner = &fakeRunner{}
+		var h uint64
+		hourly = &h
+		mgr = NewManager(nftConf, rulesPath, runner, nil)
+		mgr.SetNowFunc(func() time.Time { return baseNow })
+		mgr.SetTrafficDeltaHook(func(_ time.Time, perRule map[string]uint64) {
+			for _, v := range perRule {
+				*hourly += v
+			}
+		})
+		if err := mgr.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.AddRule(ctx, RuleInput{
+			LocalPort: "2222", RemoteAddr: "198.51.100.1", RemotePort: "443", QuotaGB: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Seed committed baseline at 1000 (up=400, down=600)
+		if out := mgr.ReconcileCycleDirectional(ctx, map[string]RuleCounter{
+			"2222": {Total: 1000, Up: 400, Down: 600, HasDir: true},
+		}, nil, false); out.ApplyErr != nil {
+			t.Fatal(out.ApplyErr)
+		}
+		*hourly = 0
+		return
+	}
+
+	t.Run("changed_prepare_failure_rolls_back_and_skips_nft_apply", func(t *testing.T) {
+		dir, _, rulesPath, runner, mgr, hourly := setup(t)
+		runner.commands = nil
+		mgr.persistStepHook = func(step string) error {
+			if step == "prepare" {
+				return errors.New("injected changed prepare error")
+			}
+			return nil
+		}
+
+		// Exceed 1 GB quota to trigger changed=true branch
+		out := mgr.ReconcileCycleDirectional(ctx, map[string]RuleCounter{
+			"2222": {Total: oneGB + 5000, Up: 5000, Down: oneGB, HasDir: true},
+		}, nil, false)
+		if out.ApplyErr == nil {
+			t.Fatal("expected ApplyErr on changed-branch prepare failure")
+		}
+		if len(out.QuotaAlerts) != 0 || *hourly != 0 {
+			t.Fatalf("must not emit alerts/hourly on failed persist: alerts=%v hourly=%d", out.QuotaAlerts, *hourly)
+		}
+		for _, cmd := range runner.commands {
+			if strings.HasPrefix(cmd, "nft -f ") {
+				t.Fatalf("must not invoke nft -f when persist failed: %v", runner.commands)
+			}
+		}
+		if s := mgr.Snapshot()[0]; !s.Enabled || s.UsedBytes != 1000 {
+			t.Fatalf("in-memory rule not rolled back: %+v", s)
+		}
+		if doc := readSnapDoc(t, dir); doc.State != "committed" || doc.Counters["2222"].Total != 1000 {
+			t.Fatalf("disk counter_snap changed unexpectedly: %+v", doc)
+		}
+		if r := readDiskRules(t, rulesPath)[0]; !r.Enabled || r.UsedBytes != 1000 {
+			t.Fatalf("disk rules.json changed unexpectedly: %+v", r)
+		}
+
+		// Clear fault and retry -> quota cutoff succeeds and delta counted exactly once
+		mgr.persistStepHook = nil
+		out = mgr.ReconcileCycleDirectional(ctx, map[string]RuleCounter{
+			"2222": {Total: oneGB + 5000, Up: 5000, Down: oneGB, HasDir: true},
+		}, nil, false)
+		if out.ApplyErr != nil || !out.Applied || len(out.QuotaAlerts) != 1 {
+			t.Fatalf("retry failed: out=%+v", out)
+		}
+		if s := mgr.Snapshot()[0]; s.Enabled || s.DisabledReason != "quota" || s.UsedBytes != oneGB+5000 {
+			t.Fatalf("post-retry rule state mismatch: %+v", s)
+		}
+		if *hourly != oneGB+4000 {
+			t.Fatalf("hourly delta mismatch: got %d, want %d", *hourly, oneGB+4000)
+		}
+	})
+
+	t.Run("changed_crash_after_persist_before_nft_apply_no_double_count", func(t *testing.T) {
+		dir, nftConf, rulesPath, runner, _, _ := setup(t)
+		// Simulate rules.json + counter_snap.json already committed at oneGB+5000 before nft -f ran
+		rules := readDiskRules(t, rulesPath)
+		rules[0].UsedBytes = oneGB + 5000
+		rules[0].BytesUp = 5000
+		rules[0].BytesDown = oneGB
+		rules[0].Enabled = false
+		rules[0].DisabledReason = "quota"
+		rawRules, _ := json.MarshalIndent(rules, "", "  ")
+		if err := os.WriteFile(rulesPath, rawRules, 0600); err != nil {
+			t.Fatal(err)
+		}
+		snap := CounterSnapState{
+			Version:     counterSnapVersion,
+			CommitSeq:   2,
+			State:       "committed",
+			Counters:    map[string]RuleCounter{"2222": {Total: oneGB + 5000, Up: 5000, Down: oneGB, HasDir: true}},
+			RulesTotals: map[string]uint64{"2222": oneGB + 5000},
+		}
+		rawSnap, _ := json.MarshalIndent(snap, "", "  ")
+		if err := os.WriteFile(filepath.Join(dir, "counter_snap.json"), rawSnap, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Kernel continued during crash window to oneGB+8000 (delta = +3000)
+		runner.counterJSON = dirCounterJSON("2222", 6000, oneGB+2000)
+		var hourlyDelta uint64
+		mgr2 := NewManager(nftConf, rulesPath, runner, nil)
+		mgr2.SetNowFunc(func() time.Time { return baseNow.Add(time.Minute) })
+		mgr2.SetTrafficDeltaHook(func(_ time.Time, perRule map[string]uint64) {
+			for _, v := range perRule {
+				hourlyDelta += v
+			}
+		})
+		if err := mgr2.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr2.ApplyCurrent(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if s := mgr2.Snapshot()[0]; s.UsedBytes != oneGB+8000 || s.BytesUp != 6000 || s.BytesDown != oneGB+2000 || hourlyDelta != 3000 {
+			t.Fatalf("post-crash changed-branch mismatch: rule=%+v delta=%d", s, hourlyDelta)
+		}
+	})
+
+	t.Run("changed_nft_apply_failure_rolls_back_rules_and_snap", func(t *testing.T) {
+		dir, _, rulesPath, runner, mgr, hourly := setup(t)
+		runner.failNftLoad = true
+		out := mgr.ReconcileCycleDirectional(ctx, map[string]RuleCounter{
+			"2222": {Total: oneGB + 5000, Up: 5000, Down: oneGB, HasDir: true},
+		}, nil, false)
+		if out.ApplyErr == nil {
+			t.Fatal("expected ApplyErr when nft -f fails")
+		}
+		if len(out.QuotaAlerts) != 0 || *hourly != 0 {
+			t.Fatalf("must not emit alerts/hourly when nft -f failed: alerts=%v hourly=%d", out.QuotaAlerts, *hourly)
+		}
+		if r := readDiskRules(t, rulesPath)[0]; !r.Enabled || r.UsedBytes != 1000 {
+			t.Fatalf("rollback did not restore rules.json: %+v", r)
+		}
+		// Since rollback's backup writeAndLoadNft also fails (failNftLoad still true),
+		// counter_snap.json must stay synced to prevSnap (1000) rather than jumping to oneGB+5000.
+		if doc := readSnapDoc(t, dir); doc.State != "committed" || doc.Counters["2222"].Total != 1000 {
+			t.Fatalf("rollback did not restore counter_snap.json to prevSnap: %+v", doc)
+		}
+
+		// Recovery tick succeeds cleanly with zero loss and zero dup
+		runner.failNftLoad = false
+		out = mgr.ReconcileCycleDirectional(ctx, map[string]RuleCounter{
+			"2222": {Total: oneGB + 5000, Up: 5000, Down: oneGB, HasDir: true},
+		}, nil, false)
+		if out.ApplyErr != nil || !out.Applied || len(out.QuotaAlerts) != 1 {
+			t.Fatalf("recovery tick failed: out=%+v", out)
+		}
+		if s := mgr.Snapshot()[0]; s.Enabled || s.DisabledReason != "quota" || s.UsedBytes != oneGB+5000 {
+			t.Fatalf("recovery rule mismatch: %+v", s)
+		}
+		if *hourly != oneGB+4000 {
+			t.Fatalf("recovery hourly mismatch: got %d, want %d", *hourly, oneGB+4000)
+		}
+	})
+}
