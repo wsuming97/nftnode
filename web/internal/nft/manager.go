@@ -20,8 +20,9 @@ import (
 )
 
 var (
-	ErrRuleNotFound = errors.New("规则不存在")
-	ErrPortConflict = errors.New("端口已被占用")
+	ErrRuleNotFound  = errors.New("规则不存在")
+	ErrPortConflict  = errors.New("端口已被占用")
+	ErrQuotaExceeded = errors.New("流量已超额，请先重置流量或调高配额后再启用")
 )
 
 type RuleInput struct {
@@ -29,6 +30,7 @@ type RuleInput struct {
 	RemoteAddr string  `json:"remote_addr"`
 	RemotePort string  `json:"remote_port"`
 	Note       string  `json:"note"`
+	Group      *string `json:"group,omitempty"`
 	QuotaGB    float64 `json:"quota_gb"`
 	ResetDay   int     `json:"reset_day"`
 }
@@ -42,6 +44,20 @@ type CycleOutcome struct {
 	ApplyErr          error
 }
 
+const counterSnapVersion = 1
+
+// CounterSnapState persists the kernel counter baseline with a two-phase commit marker
+// so rules.json and counter_snap.json recover consistently after crashes or partial writes.
+type CounterSnapState struct {
+	Version         int                    `json:"version"`
+	CommitSeq       uint64                 `json:"commit_seq"`
+	State           string                 `json:"state"` // "committed" | "pending"
+	Counters        map[string]RuleCounter `json:"counters"`
+	RulesTotals     map[string]uint64      `json:"rules_totals,omitempty"`
+	PendingCounters map[string]RuleCounter `json:"pending_counters,omitempty"`
+	PendingTotals   map[string]uint64      `json:"pending_totals,omitempty"`
+}
+
 // Manager manages nftables forwarding rules with split locks:
 // - rulesMu (RWMutex): protects in-memory rules slice, lastCounterSnap, rulesGen, and dirty flag.
 //   Never held across DNS network I/O or `nft` subprocess execution!
@@ -50,16 +66,22 @@ type Manager struct {
 	rulesMu         sync.RWMutex
 	applyMu         sync.Mutex
 	rules           []ForwardRule
-	lastCounterSnap map[string]uint64
+	lastCounterSnap map[string]RuleCounter
+	persistedSnap   map[string]RuleCounter
+	persistedTotals map[string]uint64
+	commitSeq       uint64
+	snapLoaded      bool
 	rulesGen        uint64
 	appliedGen      uint64
 	dirty           bool
 
-	configPath string
-	rulesPath  string
-	runner     CommandRunner
-	dns        *DNSResolver
-	nowFn      func() time.Time
+	configPath      string
+	rulesPath       string
+	runner          CommandRunner
+	dns             *DNSResolver
+	nowFn           func() time.Time
+	onTrafficDelta  func(now time.Time, perRule map[string]uint64)
+	persistStepHook func(step string) error // test-only fault injection ("prepare"|"rules"|"commit")
 }
 
 func NewManager(configPath, rulesPath string, runner CommandRunner, dns *DNSResolver) *Manager {
@@ -71,7 +93,9 @@ func NewManager(configPath, rulesPath string, runner CommandRunner, dns *DNSReso
 	}
 	return &Manager{
 		rules:           []ForwardRule{},
-		lastCounterSnap: make(map[string]uint64),
+		lastCounterSnap: make(map[string]RuleCounter),
+		persistedSnap:   make(map[string]RuleCounter),
+		persistedTotals: make(map[string]uint64),
 		configPath:      configPath,
 		rulesPath:       rulesPath,
 		runner:          runner,
@@ -83,6 +107,14 @@ func NewManager(configPath, rulesPath string, runner CommandRunner, dns *DNSReso
 func (m *Manager) SetNowFunc(fn func() time.Time) {
 	m.rulesMu.Lock()
 	m.nowFn = fn
+	m.rulesMu.Unlock()
+}
+
+// SetTrafficDeltaHook registers an optional callback invoked with per-rule positive
+// byte deltas whenever counters are sampled (both periodic ticks and pre-reload flushes).
+func (m *Manager) SetTrafficDeltaHook(fn func(now time.Time, perRule map[string]uint64)) {
+	m.rulesMu.Lock()
+	m.onTrafficDelta = fn
 	m.rulesMu.Unlock()
 }
 
@@ -149,13 +181,274 @@ func (m *Manager) Load() error {
 			loaded[i].SchemaVersion = CurrentSchemaVersion
 			changed = true
 		}
+		if loaded[i].Enabled && loaded[i].DisabledReason != "" {
+			loaded[i].DisabledReason = ""
+			changed = true
+		} else if !loaded[i].Enabled && loaded[i].DisabledReason == "" {
+			if loaded[i].QuotaGB > 0 && float64(loaded[i].UsedBytes) >= loaded[i].QuotaGB*1024*1024*1024 {
+				loaded[i].DisabledReason = "quota"
+			} else {
+				loaded[i].DisabledReason = "manual"
+			}
+			changed = true
+		}
 	}
 	m.rules = loaded
 	m.rulesGen++
+	m.persistedTotals = rulesTotalsMap(m.rules)
+	m.loadCounterSnapLocked()
 	if changed {
 		return m.saveRulesLocked()
 	}
 	return nil
+}
+
+func (m *Manager) counterSnapPath() string {
+	return filepath.Join(filepath.Dir(m.rulesPath), "counter_snap.json")
+}
+
+func cloneCounterMap(src map[string]RuleCounter) map[string]RuleCounter {
+	cp := make(map[string]RuleCounter, len(src))
+	for k, v := range src {
+		cp[k] = v
+	}
+	return cp
+}
+
+func rulesTotalsMap(rules []ForwardRule) map[string]uint64 {
+	res := make(map[string]uint64, len(rules))
+	for _, r := range rules {
+		res[r.LocalPort] = r.UsedBytes
+	}
+	return res
+}
+
+func cloneTotalsMap(src map[string]uint64) map[string]uint64 {
+	cp := make(map[string]uint64, len(src))
+	for k, v := range src {
+		cp[k] = v
+	}
+	return cp
+}
+
+func totalsEqual(a, b map[string]uint64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+// loadCounterSnapLocked restores the last persisted kernel counter baseline and reconciles
+// any torn two-phase write ("pending" state) against the actual rules.json totals on disk.
+// Backward-compatible with both missing files (v2.0.0) and legacy bare map[string]RuleCounter JSON.
+func (m *Manager) loadCounterSnapLocked() {
+	snapPath := m.counterSnapPath()
+	var raw []byte
+	err := store.WithFileLock(snapPath, func() error {
+		var rerr error
+		raw, rerr = os.ReadFile(snapPath)
+		if os.IsNotExist(rerr) {
+			raw = nil
+			return nil
+		}
+		return rerr
+	})
+	if err != nil || len(raw) == 0 {
+		m.lastCounterSnap = make(map[string]RuleCounter)
+		m.persistedSnap = make(map[string]RuleCounter)
+		m.snapLoaded = false
+		return
+	}
+
+	var doc CounterSnapState
+	if err := json.Unmarshal(raw, &doc); err == nil && doc.Version >= counterSnapVersion {
+		baseCounters := cloneCounterMap(doc.Counters)
+		m.commitSeq = doc.CommitSeq
+		if doc.State == "pending" {
+			actualTotals := rulesTotalsMap(m.rules)
+			var recovered map[string]RuleCounter
+			switch {
+			case totalsEqual(actualTotals, doc.PendingTotals):
+				// rules.json already reflects the pending write: roll forward to avoid double-counting.
+				recovered = cloneCounterMap(doc.PendingCounters)
+				m.commitSeq++
+				log.Printf("[nft] 检测到未完成的流量提交 (seq=%d)，已按 rules.json 自动前滚基线", doc.CommitSeq)
+			case totalsEqual(actualTotals, doc.RulesTotals):
+				// rules.json still has pre-write totals: roll back to avoid losing traffic.
+				recovered = baseCounters
+				log.Printf("[nft] 检测到未完成的流量提交 (seq=%d)，已回滚至提交前基线", doc.CommitSeq)
+			default:
+				// Mixed state (e.g., external rule edit): reconcile conservatively per port.
+				recovered = make(map[string]RuleCounter, len(baseCounters)+len(doc.PendingCounters))
+				for port, c := range baseCounters {
+					recovered[port] = c
+				}
+				for port, pc := range doc.PendingCounters {
+					act := actualTotals[port]
+					pend := doc.PendingTotals[port]
+					prev := doc.RulesTotals[port]
+					if act >= pend && pend > prev {
+						recovered[port] = pc
+					}
+				}
+				m.commitSeq++
+				log.Printf("[nft] 检测到混合状态的流量提交 (seq=%d)，已按端口保守恢复基线", doc.CommitSeq)
+			}
+			m.lastCounterSnap = recovered
+			m.persistedSnap = cloneCounterMap(recovered)
+			m.snapLoaded = true
+			if serr := m.saveCommittedSnapLocked(recovered); serr != nil {
+				log.Printf("[nft] 恢复后重写 counter_snap.json 失败: %v", serr)
+			}
+			return
+		}
+		m.lastCounterSnap = baseCounters
+		m.persistedSnap = cloneCounterMap(baseCounters)
+		m.snapLoaded = true
+		return
+	}
+
+	// Legacy fallback: bare map[string]RuleCounter format from earlier builds.
+	var legacy map[string]RuleCounter
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		log.Printf("[nft] 解析 counter_snap.json 失败，重置基线: %v", err)
+		m.lastCounterSnap = make(map[string]RuleCounter)
+		m.persistedSnap = make(map[string]RuleCounter)
+		m.snapLoaded = false
+		return
+	}
+	if legacy == nil {
+		legacy = make(map[string]RuleCounter)
+	}
+	m.lastCounterSnap = cloneCounterMap(legacy)
+	m.persistedSnap = cloneCounterMap(legacy)
+	m.snapLoaded = true
+}
+
+func (m *Manager) writeCounterSnapFile(doc CounterSnapState) error {
+	snapPath := m.counterSnapPath()
+	return store.WithFileLock(snapPath, func() error {
+		return store.SaveJSON(snapPath, doc, 0600)
+	})
+}
+
+func (m *Manager) saveCommittedSnapLocked(snap map[string]RuleCounter) error {
+	next := cloneCounterMap(snap)
+	totals := cloneTotalsMap(m.persistedTotals)
+	if totals == nil {
+		totals = rulesTotalsMap(m.rules)
+	}
+	doc := CounterSnapState{
+		Version:     counterSnapVersion,
+		CommitSeq:   m.commitSeq,
+		State:       "committed",
+		Counters:    next,
+		RulesTotals: totals,
+	}
+	if err := m.writeCounterSnapFile(doc); err != nil {
+		return err
+	}
+	m.persistedSnap = cloneCounterMap(next)
+	return nil
+}
+
+// persistRulesAndSnapLocked writes rules.json and counter_snap.json using a 3-step
+// prepare -> rules -> commit protocol under rulesPath's file lock.
+// Returns rulesCommitted=true if rules.json was durably updated on disk (even if step C failed),
+// so callers know whether to keep or roll back in-memory state.
+func (m *Manager) persistRulesAndSnapLocked(nextSnap map[string]RuleCounter) (rulesCommitted bool, err error) {
+	prevSnap := cloneCounterMap(m.persistedSnap)
+	prevTotals := cloneTotalsMap(m.persistedTotals)
+	nextSnapCopy := cloneCounterMap(nextSnap)
+	nextTotals := rulesTotalsMap(m.rules)
+	hook := m.persistStepHook
+
+	lockErr := store.WithFileLock(m.rulesPath, func() error {
+		// Step A: record durable "pending" intent in counter_snap.json before touching rules.json.
+		if hook != nil {
+			if herr := hook("prepare"); herr != nil {
+				return fmt.Errorf("prepare counter_snap: %w", herr)
+			}
+		}
+		pendingDoc := CounterSnapState{
+			Version:         counterSnapVersion,
+			CommitSeq:       m.commitSeq,
+			State:           "pending",
+			Counters:        prevSnap,
+			RulesTotals:     prevTotals,
+			PendingCounters: nextSnapCopy,
+			PendingTotals:   nextTotals,
+		}
+		if perr := m.writeCounterSnapFile(pendingDoc); perr != nil {
+			return fmt.Errorf("写入 pending counter_snap.json 失败: %w", perr)
+		}
+
+		// Step B: atomically persist rules.json.
+		if hook != nil {
+			if herr := hook("rules"); herr != nil {
+				// Best-effort revert of pending marker back to previous committed state.
+				_ = m.writeCounterSnapFile(CounterSnapState{
+					Version:     counterSnapVersion,
+					CommitSeq:   m.commitSeq,
+					State:       "committed",
+					Counters:    prevSnap,
+					RulesTotals: prevTotals,
+				})
+				return fmt.Errorf("write rules.json: %w", herr)
+			}
+		}
+		if rerr := m.saveRulesFileLocked(); rerr != nil {
+			_ = m.writeCounterSnapFile(CounterSnapState{
+				Version:     counterSnapVersion,
+				CommitSeq:   m.commitSeq,
+				State:       "committed",
+				Counters:    prevSnap,
+				RulesTotals: prevTotals,
+			})
+			return fmt.Errorf("写入 rules.json 失败: %w", rerr)
+		}
+		rulesCommitted = true
+
+		// Step C: finalize counter_snap.json to "committed" with incremented commit_seq.
+		if hook != nil {
+			if herr := hook("commit"); herr != nil {
+				return fmt.Errorf("commit counter_snap: %w", herr)
+			}
+		}
+		commitDoc := CounterSnapState{
+			Version:     counterSnapVersion,
+			CommitSeq:   m.commitSeq + 1,
+			State:       "committed",
+			Counters:    nextSnapCopy,
+			RulesTotals: nextTotals,
+		}
+		if cerr := m.writeCounterSnapFile(commitDoc); cerr != nil {
+			return fmt.Errorf("提交 counter_snap.json 失败: %w", cerr)
+		}
+		return nil
+	})
+
+	if lockErr != nil {
+		if rulesCommitted {
+			// rules.json is already durable and pending marker is on disk for next Load() roll-forward.
+			m.lastCounterSnap = cloneCounterMap(nextSnapCopy)
+			m.snapLoaded = true
+			log.Printf("[nft] rules.json 已写入但提交 counter_snap.json 失败（重启将自动前滚）: %v", lockErr)
+		}
+		return rulesCommitted, lockErr
+	}
+
+	m.commitSeq++
+	m.lastCounterSnap = cloneCounterMap(nextSnapCopy)
+	m.persistedSnap = cloneCounterMap(nextSnapCopy)
+	m.persistedTotals = cloneTotalsMap(nextTotals)
+	m.snapLoaded = true
+	return true, nil
 }
 
 // Snapshot returns a copy of all rules without blocking writers for long.
@@ -231,42 +524,152 @@ func (m *Manager) saveRulesFileLocked() error {
 		return err
 	}
 	m.dirty = false
+	m.persistedTotals = rulesTotalsMap(m.rules)
 	return nil
+}
+
+// computeCounterDelta computes per-rule traffic deltas from consecutive kernel counter snapshots.
+// For hourly history (hourlyDelta), a counter drop (cur < prev) is strictly treated as 0 so
+// resets never cause underflow or phantom spikes.
+func computeCounterDelta(cur, prev RuleCounter) (usedDelta, upDelta, downDelta, hourlyDelta uint64) {
+	if cur.HasDir {
+		var hourlyUp, hourlyDown uint64
+		if cur.Up >= prev.Up {
+			upDelta = cur.Up - prev.Up
+			hourlyUp = upDelta
+		} else {
+			upDelta = cur.Up
+		}
+		if cur.Down >= prev.Down {
+			downDelta = cur.Down - prev.Down
+			hourlyDown = downDelta
+		} else {
+			downDelta = cur.Down
+		}
+		usedDelta = upDelta + downDelta
+		hourlyDelta = hourlyUp + hourlyDown
+		return
+	}
+	if cur.Total >= prev.Total {
+		usedDelta = cur.Total - prev.Total
+		hourlyDelta = usedDelta
+	} else {
+		usedDelta = cur.Total
+	}
+	return
 }
 
 // sampleAndMergeCounters reads current forward-chain counters and records the latest
 // sampled snapshot WITHOUT clearing lastCounterSnap; the snapshot is cleared ONLY after
 // writeAndLoadNft succeeds and resets kernel counters to 0.
 func (m *Manager) sampleAndMergeCounters(ctx context.Context) {
+	now, hourlyDeltas, hook := m.sampleAndMergeCountersDeferred(ctx)
+	if hook != nil && len(hourlyDeltas) > 0 {
+		hook(now, hourlyDeltas)
+	}
+}
+
+// sampleAndMergeCountersDeferred reads current forward-chain counters and merges deltas into
+// memory WITHOUT invoking the hourly traffic hook, allowing transactional callers (like
+// FlushCounters) to fire the hook only after rules.json is durably persisted.
+func (m *Manager) sampleAndMergeCountersDeferred(ctx context.Context) (time.Time, map[string]uint64, func(time.Time, map[string]uint64)) {
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	out, err := m.runner.Output(cctx, "nft", "-j", "list", "chain", "inet", "nft_forward", "forward")
 	if err != nil {
-		return
+		return time.Time{}, nil, nil
 	}
-	counterMap := ParseCounters(out)
+	counterMap := ParseDirectionalCounters(out)
 	if len(counterMap) == 0 {
-		return
+		return time.Time{}, nil, nil
 	}
 	m.rulesMu.Lock()
-	defer m.rulesMu.Unlock()
+	now := m.nowFn()
+	hook := m.onTrafficDelta
+	var hourlyDeltas map[string]uint64
 	for i := range m.rules {
 		lp := m.rules[i].LocalPort
 		if cur, ok := counterMap[lp]; ok {
-			prev := m.lastCounterSnap[lp]
-			var delta uint64
-			if cur >= prev {
-				delta = cur - prev
-			} else {
-				delta = cur
+			// On first upgrade from v2.0.0 (no counter_snap.json yet), a legacy single-counter
+			// value for a rule with existing UsedBytes is treated as the already-accounted baseline
+			// to prevent double-counting historical kernel counters on startup reload.
+			prev, hasPrev := m.lastCounterSnap[lp]
+			if !m.snapLoaded && !hasPrev && !cur.HasDir && m.rules[i].UsedBytes > 0 {
+				m.lastCounterSnap[lp] = cur
+				continue
 			}
-			if delta > 0 {
-				m.rules[i].UsedBytes += delta
+			usedDelta, upDelta, downDelta, hourlyDelta := computeCounterDelta(cur, prev)
+			if usedDelta > 0 {
+				m.rules[i].UsedBytes += usedDelta
+				m.rules[i].BytesUp += upDelta
+				m.rules[i].BytesDown += downDelta
 				m.dirty = true
+			}
+			if hourlyDelta > 0 && hook != nil {
+				if hourlyDeltas == nil {
+					hourlyDeltas = make(map[string]uint64)
+				}
+				hourlyDeltas[m.rules[i].ID] += hourlyDelta
 			}
 			m.lastCounterSnap[lp] = cur
 		}
 	}
+	m.rulesMu.Unlock()
+	return now, hourlyDeltas, hook
+}
+
+// FlushCounters samples current kernel counters, persists rules.json + counter_snap.json
+// consistently via two-phase commit without reloading nftables, and invokes the hourly
+// traffic hook ONLY after rules.json has been durably written.
+func (m *Manager) FlushCounters(ctx context.Context) error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
+	m.rulesMu.Lock()
+	backupRules := copyRules(m.rules)
+	prevSnap := cloneCounterMap(m.lastCounterSnap)
+	prevDirty := m.dirty
+	prevSnapLoaded := m.snapLoaded
+	m.rulesMu.Unlock()
+
+	now, hourlyDeltas, hook := m.sampleAndMergeCountersDeferred(ctx)
+
+	m.rulesMu.Lock()
+	if m.dirty {
+		rulesCommitted, err := m.persistRulesAndSnapLocked(m.lastCounterSnap)
+		if err != nil && !rulesCommitted {
+			m.rules = backupRules
+			m.lastCounterSnap = prevSnap
+			m.dirty = prevDirty
+			m.snapLoaded = prevSnapLoaded
+			m.rulesMu.Unlock()
+			return err
+		}
+		m.rulesMu.Unlock()
+		if hook != nil && len(hourlyDeltas) > 0 {
+			hook(now, hourlyDeltas)
+		}
+		return err
+	}
+	var err error
+	if len(m.lastCounterSnap) > 0 || !m.snapLoaded {
+		m.snapLoaded = true
+		err = m.saveCommittedSnapLocked(m.lastCounterSnap)
+	}
+	m.rulesMu.Unlock()
+	return err
+}
+
+// ClearCounterSnap zeroes and persists the counter baseline after the nft_forward table is deleted.
+func (m *Manager) ClearCounterSnap() {
+	m.rulesMu.Lock()
+	empty := make(map[string]RuleCounter)
+	m.lastCounterSnap = empty
+	m.snapLoaded = true
+	if err := m.saveCommittedSnapLocked(empty); err != nil {
+		log.Printf("[nft] 清空 counter_snap.json 失败: %v", err)
+	}
+	m.rulesMu.Unlock()
 }
 
 // ApplyCurrent renders the latest rules generation, validates with `nft -c -f` on a temp file,
@@ -334,10 +737,16 @@ func (m *Manager) applyCurrentUnderApplyMu(ctx context.Context, sampleFirst bool
 		m.appliedGen = gen
 	}
 	// Kernel table reload succeeded and reset kernel counters to 0.
-	m.lastCounterSnap = make(map[string]uint64)
+	emptySnap := make(map[string]RuleCounter)
 	if m.dirty {
-		_ = m.saveRulesLocked()
+		if rulesCommitted, perr := m.persistRulesAndSnapLocked(emptySnap); perr != nil {
+			log.Printf("[nft] 重载后持久化规则与基线失败 (rulesCommitted=%v): %v", rulesCommitted, perr)
+		}
+	} else if serr := m.saveCommittedSnapLocked(emptySnap); serr != nil {
+		log.Printf("[nft] 重载后写入 counter_snap.json 失败: %v", serr)
 	}
+	m.lastCounterSnap = emptySnap
+	m.snapLoaded = true
 	m.rulesMu.Unlock()
 	return nil
 }
@@ -419,6 +828,14 @@ func (m *Manager) AddRule(ctx context.Context, input RuleInput) (ForwardRule, er
 	if !validation.ValidateResetDay(input.ResetDay) {
 		return ForwardRule{}, fmt.Errorf("重置日必须在 0-31 之间")
 	}
+	normGroup := ""
+	if input.Group != nil {
+		g, ok := validation.NormalizeGroup(*input.Group)
+		if !ok {
+			return ForwardRule{}, fmt.Errorf("分组名称无效：最多 32 个字符，仅允许中英文、数字、空格及 - _ .")
+		}
+		normGroup = g
+	}
 
 	// Pre-resolve domain outside locks.
 	resolvedIP := ""
@@ -448,6 +865,7 @@ func (m *Manager) AddRule(ctx context.Context, input RuleInput) (ForwardRule, er
 		RemoteAddr:     input.RemoteAddr,
 		RemotePort:     input.RemotePort,
 		Note:           input.Note,
+		Group:          normGroup,
 		QuotaGB:        input.QuotaGB,
 		ResetDay:       input.ResetDay,
 		LastResetTime:  initialLastResetTime(m.nowFn(), input.ResetDay),
@@ -511,6 +929,15 @@ func (m *Manager) BatchAddRules(ctx context.Context, items []RuleInput) (int, []
 			failed = append(failed, fmt.Sprintf("端口 %s 配额或重置日无效", item.LocalPort))
 			continue
 		}
+		normGroup := ""
+		if item.Group != nil {
+			g, ok := validation.NormalizeGroup(*item.Group)
+			if !ok {
+				failed = append(failed, fmt.Sprintf("端口 %s 分组名称无效", item.LocalPort))
+				continue
+			}
+			normGroup = g
+		}
 		exists := false
 		for _, r := range m.rules {
 			if r.LocalPort == item.LocalPort {
@@ -534,6 +961,7 @@ func (m *Manager) BatchAddRules(ctx context.Context, items []RuleInput) (int, []
 			RemoteAddr:     item.RemoteAddr,
 			RemotePort:     item.RemotePort,
 			Note:           item.Note,
+			Group:          normGroup,
 			QuotaGB:        item.QuotaGB,
 			ResetDay:       item.ResetDay,
 			LastResetTime:  initialLastResetTime(now, item.ResetDay),
@@ -580,6 +1008,14 @@ func (m *Manager) UpdateRule(ctx context.Context, id string, input RuleInput) er
 	if !validation.ValidateResetDay(input.ResetDay) {
 		return fmt.Errorf("重置日必须在 0-31 之间")
 	}
+	var normGroup string
+	if input.Group != nil {
+		g, ok := validation.NormalizeGroup(*input.Group)
+		if !ok {
+			return fmt.Errorf("分组名称无效：最多 32 个字符，仅允许中英文、数字、空格及 - _ .")
+		}
+		normGroup = g
+	}
 
 	resolvedIP := ""
 	cleanTarget := strings.Trim(input.RemoteAddr, "[]")
@@ -622,6 +1058,9 @@ func (m *Manager) UpdateRule(ctx context.Context, id string, input RuleInput) er
 				m.rules[i].RemotePort = input.RemotePort
 			}
 			m.rules[i].Note = input.Note
+			if input.Group != nil {
+				m.rules[i].Group = normGroup
+			}
 			m.rules[i].QuotaGB = input.QuotaGB
 
 			oldResetDay := m.rules[i].ResetDay
@@ -696,7 +1135,73 @@ func (m *Manager) DeleteRule(ctx context.Context, id string) error {
 	return nil
 }
 
-// ResetRuleUsage zeroes a rule's UsedBytes and re-enables forwarding, preserving other rules' counters.
+// SetRuleEnabled manually enables or pauses a forwarding rule without conflicting with
+// automatic quota cutoff:
+// - Pausing sets Enabled=false, DisabledReason="manual", skips prerouting, and drops in
+//   forward via "paused_<port>" so both new and established TCP/UDP sessions stop immediately.
+// - Enabling refuses with ErrQuotaExceeded if the rule is currently over its monthly quota.
+func (m *Manager) SetRuleEnabled(ctx context.Context, id string, enabled bool) (ForwardRule, error) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
+	m.sampleAndMergeCounters(ctx)
+
+	m.rulesMu.Lock()
+	backup := copyRules(m.rules)
+	idx := -1
+	for i := range m.rules {
+		if m.rules[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.rulesMu.Unlock()
+		return ForwardRule{}, ErrRuleNotFound
+	}
+
+	if enabled {
+		r := &m.rules[idx]
+		if r.QuotaGB > 0 && float64(r.UsedBytes) >= r.QuotaGB*1024*1024*1024 {
+			m.rulesMu.Unlock()
+			return ForwardRule{}, ErrQuotaExceeded
+		}
+		if r.Enabled && r.DisabledReason == "" {
+			cp := *r
+			m.rulesMu.Unlock()
+			return cp, nil
+		}
+		r.Enabled = true
+		r.DisabledReason = ""
+	} else {
+		r := &m.rules[idx]
+		if !r.Enabled && r.DisabledReason == "manual" {
+			cp := *r
+			m.rulesMu.Unlock()
+			return cp, nil
+		}
+		r.Enabled = false
+		r.DisabledReason = "manual"
+	}
+
+	updated := m.rules[idx]
+	m.rulesGen++
+	if err := m.saveRulesLocked(); err != nil {
+		m.rules = backup
+		m.rulesMu.Unlock()
+		return ForwardRule{}, fmt.Errorf("保存规则失败: %w", err)
+	}
+	m.rulesMu.Unlock()
+
+	if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
+		m.rollback(ctx, backup)
+		return ForwardRule{}, err
+	}
+	return updated, nil
+}
+
+// ResetRuleUsage zeroes a rule's UsedBytes/BytesUp/BytesDown and re-enables quota-suspended forwarding
+// while respecting manual pause state and preserving other rules' counters.
 func (m *Manager) ResetRuleUsage(ctx context.Context, id string) error {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
@@ -709,8 +1214,12 @@ func (m *Manager) ResetRuleUsage(ctx context.Context, id string) error {
 	for i := range m.rules {
 		if m.rules[i].ID == id {
 			m.rules[i].UsedBytes = 0
-			m.rules[i].Enabled = true
-			m.rules[i].DisabledReason = ""
+			m.rules[i].BytesUp = 0
+			m.rules[i].BytesDown = 0
+			if m.rules[i].DisabledReason != "manual" {
+				m.rules[i].Enabled = true
+				m.rules[i].DisabledReason = ""
+			}
 			found = true
 			break
 		}
@@ -780,25 +1289,48 @@ func (m *Manager) UpdateQuota(ctx context.Context, id string, quotaGB float64) e
 }
 
 func (m *Manager) rollback(ctx context.Context, backup []ForwardRule) {
+	m.rulesMu.RLock()
+	prevSnap := cloneCounterMap(m.lastCounterSnap)
+	m.rulesMu.RUnlock()
+	m.rollbackWithSnap(ctx, backup, prevSnap)
+}
+
+func (m *Manager) rollbackWithSnap(ctx context.Context, backup []ForwardRule, prevSnap map[string]RuleCounter) {
 	m.rulesMu.Lock()
 	m.rules = backup
 	m.rulesGen++
-	_ = m.saveRulesLocked()
+	if rulesCommitted, err := m.persistRulesAndSnapLocked(prevSnap); err != nil {
+		log.Printf("[nft] 回滚保存 rules.json 与 counter_snap.json 失败 (rulesCommitted=%v): %v", rulesCommitted, err)
+	}
 	m.rulesMu.Unlock()
 	if err := m.writeAndLoadNft(ctx, backup); err == nil {
 		m.rulesMu.Lock()
-		m.lastCounterSnap = make(map[string]uint64)
+		empty := make(map[string]RuleCounter)
+		m.lastCounterSnap = empty
+		m.snapLoaded = true
+		if serr := m.saveCommittedSnapLocked(empty); serr != nil {
+			log.Printf("[nft] 回滚后写入 counter_snap.json 失败: %v", serr)
+		}
 		m.rulesMu.Unlock()
 	}
 }
 
-// ReconcileCycle executes one polling pass cleanly:
+// ReconcileCycle executes one polling pass using legacy total-only counter maps.
+func (m *Manager) ReconcileCycle(ctx context.Context, counterMap map[string]uint64, reachMap map[string]bool, forwardBlocked bool) CycleOutcome {
+	dirMap := make(map[string]RuleCounter, len(counterMap))
+	for port, total := range counterMap {
+		dirMap[port] = RuleCounter{Total: total}
+	}
+	return m.ReconcileCycleDirectional(ctx, dirMap, reachMap, forwardBlocked)
+}
+
+// ReconcileCycleDirectional executes one polling pass cleanly with optional up/down breakdown:
 // 1. Reads counters & resolves all domain targets OUTSIDE rulesMu (zero reader blocking).
 // 2. Applies deltas, DNS updates (re-checking rule.RemoteAddr == resolved domain), reachability,
 //    billing resets, and quota checks under a short rulesMu.Lock().
 // 3. Applies nftables changes under applyMu; only emits QuotaAlerts when apply succeeded!
-// 4. Persists rules.json only when dirty (delta > 0 or config changed).
-func (m *Manager) ReconcileCycle(ctx context.Context, counterMap map[string]uint64, reachMap map[string]bool, forwardBlocked bool) CycleOutcome {
+// 4. Persists rules.json only when dirty (delta > 0 or config changed) and notifies traffic hook.
+func (m *Manager) ReconcileCycleDirectional(ctx context.Context, counterMap map[string]RuleCounter, reachMap map[string]bool, forwardBlocked bool) CycleOutcome {
 	// Step 1: Collect unique domains under RLock and resolve concurrently OUTSIDE lock.
 	m.rulesMu.RLock()
 	domainByRuleID := make(map[string]string)
@@ -820,7 +1352,10 @@ func (m *Manager) ReconcileCycle(ctx context.Context, counterMap map[string]uint
 
 	m.rulesMu.Lock()
 	backup := copyRules(m.rules)
+	prevSnap := cloneCounterMap(m.lastCounterSnap)
+	prevDirty := m.dirty
 	now := m.nowFn()
+	hook := m.onTrafficDelta
 	currentMonth := now.Format("2006-01")
 	currentDay := now.Day()
 	lastDayOfMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, now.Location()).Day()
@@ -828,6 +1363,7 @@ func (m *Manager) ReconcileCycle(ctx context.Context, counterMap map[string]uint
 	changed := false
 	outcome := CycleOutcome{TotalRules: len(m.rules)}
 	var candidateAlerts []string
+	var hourlyDeltas map[string]uint64
 
 	for i := range m.rules {
 		// 2a. Apply DNS update ONLY if RemoteAddr has not been edited since snapshot.
@@ -847,19 +1383,22 @@ func (m *Manager) ReconcileCycle(ctx context.Context, counterMap map[string]uint
 			}
 		}
 
-		// 2b. Traffic counter delta accumulation.
-		var delta uint64
+		// 2b. Traffic counter delta accumulation (total + optional up/down).
 		if cur, ok := counterMap[m.rules[i].LocalPort]; ok {
 			prev := m.lastCounterSnap[m.rules[i].LocalPort]
-			if cur >= prev {
-				delta = cur - prev
-			} else {
-				delta = cur
-			}
-			if delta > 0 {
-				m.rules[i].UsedBytes += delta
+			usedDelta, upDelta, downDelta, hourlyDelta := computeCounterDelta(cur, prev)
+			if usedDelta > 0 {
+				m.rules[i].UsedBytes += usedDelta
+				m.rules[i].BytesUp += upDelta
+				m.rules[i].BytesDown += downDelta
 				m.dirty = true
 				outcome.ActiveTrafficCnt++
+			}
+			if hourlyDelta > 0 && hook != nil {
+				if hourlyDeltas == nil {
+					hourlyDeltas = make(map[string]uint64)
+				}
+				hourlyDeltas[m.rules[i].ID] += hourlyDelta
 			}
 		}
 
@@ -880,6 +1419,8 @@ func (m *Manager) ReconcileCycle(ctx context.Context, counterMap map[string]uint
 			}
 			if currentDay >= eff {
 				m.rules[i].UsedBytes = 0
+				m.rules[i].BytesUp = 0
+				m.rules[i].BytesDown = 0
 				if m.rules[i].DisabledReason != "manual" {
 					m.rules[i].Enabled = true
 					m.rules[i].DisabledReason = ""
@@ -914,32 +1455,66 @@ func (m *Manager) ReconcileCycle(ctx context.Context, counterMap map[string]uint
 
 	if changed {
 		m.rulesGen++
-		if err := m.saveRulesLocked(); err != nil {
+		rulesCommitted, perr := m.persistRulesAndSnapLocked(counterMap)
+		if perr != nil && !rulesCommitted {
 			m.rules = backup
+			m.dirty = prevDirty
+			m.rulesGen--
 			m.rulesMu.Unlock()
-			outcome.ApplyErr = err
+			outcome.ApplyErr = perr
 			return outcome
 		}
 		m.rulesMu.Unlock()
 
 		if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
 			log.Printf("[nft] 轮询应用规则失败，已回滚: %v", err)
-			m.rollback(ctx, backup)
+			m.rollbackWithSnap(ctx, backup, prevSnap)
 			outcome.ApplyErr = err
-			// Do NOT emit false quota alerts when apply failed and rolled back!
+			// Do NOT emit false quota alerts or hourly deltas when apply failed and rolled back!
 			return outcome
 		}
 
 		outcome.Applied = true
 		outcome.QuotaAlerts = candidateAlerts
+		if hook != nil && len(hourlyDeltas) > 0 {
+			hook(now, hourlyDeltas)
+		}
 		return outcome
 	}
 
 	// Only write rules.json when dirty (delta > 0), eliminating 1,440 idle writes/day.
+	// Use two-phase commit so rules.json and counter_snap.json stay consistent across crashes.
 	if m.dirty {
-		_ = m.saveRulesLocked()
+		rulesCommitted, perr := m.persistRulesAndSnapLocked(counterMap)
+		if perr != nil {
+			outcome.ApplyErr = perr
+			if !rulesCommitted {
+				// Prepare or rules write failed: roll back in-memory state and suppress hourlyDeltas.
+				m.rules = backup
+				m.dirty = prevDirty
+				m.rulesMu.Unlock()
+				return outcome
+			}
+			// Step C failed after rules.json was written: keep hourlyDeltas (pending marker on disk).
+			m.rulesMu.Unlock()
+			if hook != nil && len(hourlyDeltas) > 0 {
+				hook(now, hourlyDeltas)
+			}
+			return outcome
+		}
+		m.rulesMu.Unlock()
+		if hook != nil && len(hourlyDeltas) > 0 {
+			hook(now, hourlyDeltas)
+		}
+		return outcome
 	}
-	m.lastCounterSnap = counterMap
+
+	m.lastCounterSnap = cloneCounterMap(counterMap)
+	m.snapLoaded = true
 	m.rulesMu.Unlock()
+
+	if hook != nil && len(hourlyDeltas) > 0 {
+		hook(now, hourlyDeltas)
+	}
 	return outcome
 }

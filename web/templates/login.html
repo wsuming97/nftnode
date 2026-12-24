@@ -3,211 +3,344 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>nftables 转发面板 - 登录</title>
+    <title>nftables Forward — 登录</title>
+    <script>
+        (function () {
+            var pref = localStorage.getItem('nft_theme') || 'dark';
+            var light = pref === 'light' || (pref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+            document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark');
+        })();
+    </script>
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+        :root {
+            --accent: #d4552b;
+            --accent-hover: #e0663c;
+            --danger: #e5484d;
+            --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+            --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", "Cascadia Mono", Consolas, Menlo, monospace;
+            --bg: #0a0a09;
+            --panel: #0e0e0d;
+            --panel-hover: #171715;
+            --line: #2a2926;
+            --line-strong: #3d3b37;
+            --text: #f2f0eb;
+            --text-2: #b9b5ac;
+            --muted: #7d7a72;
+            --input-bg: #121211;
+            color-scheme: dark;
+        }
+        [data-theme="light"] {
+            --bg: #f6f5f1;
+            --panel: #ffffff;
+            --panel-hover: #f2f0ea;
+            --line: #d4d1c9;
+            --line-strong: #1c1b19;
+            --text: #141412;
+            --text-2: #45433e;
+            --muted: #7a776f;
+            --input-bg: #ffffff;
+            color-scheme: light;
+        }
         body {
+            font-family: var(--font-sans);
+            background: var(--bg);
+            color: var(--text);
             min-height: 100vh;
             display: flex;
-            align-items: center;
-            justify-content: center;
-            font-family: 'Inter', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-            background: linear-gradient(135deg, #eef2ff 0%, #e0e7ff 30%, #dbeafe 60%, #ede9fe 100%);
-            overflow: hidden;
+            flex-direction: column;
+            justify-content: space-between;
+            overflow-x: hidden;
+        }
+        .topbar {
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 16px 28px; border-bottom: 1px solid var(--line);
+            background: var(--panel);
+        }
+        .brand { display: flex; align-items: center; gap: 10px; }
+        .brand-mark {
+            width: 24px; height: 24px; border: 1px solid var(--text); border-radius: 50%;
+            position: relative; display: grid; place-items: center;
+        }
+        .brand-mark::after {
+            content: ""; position: absolute; width: 32px; height: 1px; background: var(--text);
+            transform: rotate(-45deg);
+        }
+        .brand-name { font-weight: 800; letter-spacing: 0.08em; font-size: 13px; text-transform: uppercase; }
+        .top-controls { display: flex; gap: 8px; }
+        .mini-btn {
+            min-height: 36px; min-width: 44px; padding: 0 11px;
+            border: 1px solid var(--line); border-radius: 2px; background: transparent;
+            color: var(--text-2); font-family: var(--font-mono); font-size: 11px;
+            letter-spacing: 0.08em; text-transform: uppercase; cursor: pointer;
+        }
+        .mini-btn:hover { color: var(--text); border-color: var(--line-strong); }
+
+        .stage {
+            flex: 1; display: grid; place-items: center; padding: 28px 16px;
+            background-image:
+                linear-gradient(to right, var(--line) 1px, transparent 1px),
+                linear-gradient(to bottom, var(--line) 1px, transparent 1px);
+            background-size: 80px 80px;
+            background-position: -1px -1px;
+        }
+        .card {
+            width: 100%; max-width: 440px;
+            background: var(--panel);
+            border: 1px solid var(--line-strong);
+        }
+        .card-head {
+            padding: 24px 26px 20px;
+            border-bottom: 1px solid var(--line);
+        }
+        .eyebrow {
+            font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.14em;
+            text-transform: uppercase; color: var(--accent); margin-bottom: 10px;
+        }
+        h1 { font-size: 28px; font-weight: 800; line-height: 1.15; letter-spacing: -0.01em; }
+        .subtitle { margin-top: 8px; color: var(--text-2); font-size: 13.5px; }
+
+        .card-body { padding: 24px 26px 26px; }
+        .field-label {
+            display: block; font-family: var(--font-mono); font-size: 10.5px;
+            letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted);
+            margin-bottom: 8px;
+        }
+        .input-wrap {
+            display: flex; align-items: center; gap: 10px;
+            border: 1px solid var(--line); background: var(--input-bg);
+            padding: 0 12px; border-radius: 2px;
+        }
+        .input-wrap:focus-within { border-color: var(--accent); }
+        .input-wrap svg { width: 16px; height: 16px; stroke: var(--muted); fill: none; stroke-width: 1.6; flex: none; }
+        .input-wrap input {
+            flex: 1; min-width: 0; height: 44px; border: 0; outline: 0;
+            background: transparent; color: var(--text); font-size: 15px;
         }
 
-        /* 背景装饰圆 */
-        .bg-decor {
-            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
-            z-index: 0; pointer-events: none; overflow: hidden;
-        }
-        .bg-decor .circle {
-            position: absolute; border-radius: 50%;
-            animation: float-gentle 20s ease-in-out infinite;
-        }
-        .bg-decor .circle:nth-child(1) {
-            width: 300px; height: 300px; top: -80px; right: -60px;
-            background: radial-gradient(circle, rgba(79,70,229,0.08), transparent 70%);
-            animation-duration: 25s;
-        }
-        .bg-decor .circle:nth-child(2) {
-            width: 200px; height: 200px; bottom: -40px; left: -40px;
-            background: radial-gradient(circle, rgba(16,185,129,0.08), transparent 70%);
-            animation-duration: 20s; animation-delay: 3s;
-        }
-        .bg-decor .circle:nth-child(3) {
-            width: 150px; height: 150px; top: 40%; left: 15%;
-            background: radial-gradient(circle, rgba(245,158,11,0.06), transparent 70%);
-            animation-duration: 18s; animation-delay: 5s;
-        }
-        @keyframes float-gentle {
-            0%, 100% { transform: translateY(0) scale(1); }
-            50% { transform: translateY(-20px) scale(1.05); }
-        }
-
-        .login-card {
-            position: relative; z-index: 1;
-            background: #ffffff;
-            border: 1px solid rgba(0,0,0,0.06);
-            border-radius: 20px;
-            padding: 48px 40px;
-            width: 400px; max-width: 90vw;
-            box-shadow: 0 20px 60px rgba(0,0,0,0.08), 0 1px 3px rgba(0,0,0,0.04);
-        }
-        .login-icon {
-            width: 48px; height: 48px;
-            background: #eef2ff;
-            border-radius: 14px;
-            display: flex; align-items: center; justify-content: center;
-            margin: 0 auto 20px;
-        }
-        .login-icon svg {
-            width: 24px; height: 24px; color: #4f46e5;
-        }
-        .login-card h1 {
-            color: #111827; font-size: 22px; text-align: center;
-            margin-bottom: 6px; font-weight: 700;
-        }
-        .login-card .subtitle {
-            color: #9ca3af; font-size: 14px;
-            text-align: center; margin-bottom: 32px;
-        }
-        .input-group {
-            position: relative; margin-bottom: 20px;
-        }
-        .input-group .icon {
-            position: absolute; left: 14px; top: 50%; transform: translateY(-50%);
-            color: #9ca3af; width: 18px; height: 18px;
-        }
-        .input-group input {
-            width: 100%; padding: 13px 16px 13px 44px;
-            background: #f5f7fa;
-            border: 1px solid rgba(0,0,0,0.08);
-            border-radius: 12px; color: #111827; font-size: 15px;
-            font-family: inherit;
-            outline: none; transition: all 0.2s;
-        }
-        .input-group input::placeholder { color: #9ca3af; }
-        .input-group input:focus {
-            border-color: #4f46e5;
-            background: #fff;
-            box-shadow: 0 0 0 3px rgba(79,70,229,0.1);
-        }
         .login-btn {
-            width: 100%; padding: 13px;
-            background: #4f46e5;
-            border: none; border-radius: 12px;
-            color: #fff; font-size: 15px; font-weight: 600;
-            font-family: inherit;
-            cursor: pointer; transition: all 0.2s;
+            width: 100%; margin-top: 18px; min-height: 46px;
+            display: flex; align-items: stretch; justify-content: space-between;
+            border: 1px solid var(--accent); border-radius: 2px;
+            background: var(--accent); color: #ffffff;
+            font-family: var(--font-mono); font-size: 12.5px; font-weight: 600;
+            letter-spacing: 0.1em; text-transform: uppercase; cursor: pointer;
         }
-        .login-btn:hover {
-            background: #4338ca;
-            transform: translateY(-1px);
-            box-shadow: 0 6px 20px rgba(79,70,229,0.3);
+        .login-btn:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+        .login-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+        .login-btn .lbl { flex: 1; display: flex; align-items: center; justify-content: center; padding: 0 14px; }
+        .login-btn .arr {
+            width: 46px; display: grid; place-items: center;
+            border-left: 1px solid rgba(0, 0, 0, 0.25); background: rgba(0, 0, 0, 0.14);
+            font-size: 16px;
         }
-        .login-btn:active { transform: translateY(0); }
+
         .error-msg {
-            color: #ef4444; font-size: 13px; text-align: center;
-            margin-top: 16px; min-height: 20px;
+            margin-top: 14px; min-height: 20px;
+            color: var(--danger); font-family: var(--font-mono); font-size: 12px;
+        }
+        .cap-list {
+            list-style: none; border-top: 1px solid var(--line);
+            padding: 16px 26px 20px; display: grid; gap: 6px;
+            font-family: var(--font-mono); font-size: 11.5px; color: var(--text-2);
+        }
+        .cap-list li { display: flex; align-items: center; gap: 10px; }
+        .sq { width: 5px; height: 5px; background: var(--accent); flex: none; }
+        .foot {
+            display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+            padding: 12px 28px; border-top: 1px solid var(--line);
+            font-family: var(--font-mono); font-size: 11px; color: var(--muted);
+            background: var(--panel);
+        }
+        @media (max-width: 768px) {
+            .mini-btn { min-height: 44px; min-width: 44px; }
+        }
+        @media (max-width: 520px) {
+            .topbar, .foot { padding-left: 16px; padding-right: 16px; }
+            .card-head, .card-body, .cap-list { padding-left: 18px; padding-right: 18px; }
+            h1 { font-size: 24px; }
         }
     </style>
 </head>
 <body>
-    <div class="bg-decor">
-        <div class="circle"></div>
-        <div class="circle"></div>
-        <div class="circle"></div>
-    </div>
-
-    <div class="login-card">
-        <div style="text-align:right;margin-bottom:-8px">
-            <button id="langToggleBtn" style="background:#eef2ff;border:1px solid rgba(79,70,229,0.25);color:#4f46e5;padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;letter-spacing:0.5px">EN</button>
+    <header class="topbar">
+        <div class="brand">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span class="brand-name">NFTABLES FORWARD</span>
         </div>
-        <div class="login-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-            </svg>
+        <div class="top-controls">
+            <button class="mini-btn" id="themeToggleBtn" type="button" title="Theme">DARK</button>
+            <button class="mini-btn" id="langToggleBtn" type="button" title="Language">EN</button>
         </div>
-        <h1 data-i18n="login.title">nftables 转发面板</h1>
-        <p class="subtitle" data-i18n="login.subtitle">请输入密码以登录管理面板</p>
+    </header>
 
-        <div class="input-group">
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
-            </svg>
-            <input type="password" id="password" placeholder="请输入登录密码" autofocus>
-        </div>
+    <main class="stage">
+        <section class="card" aria-labelledby="loginTitle">
+            <div class="card-head">
+                <div class="eyebrow" data-i18n="login.eyebrow">OPERATOR ACCESS:</div>
+                <h1 id="loginTitle" data-i18n="login.title">nftables 转发面板</h1>
+                <p class="subtitle" data-i18n="login.subtitle">请输入访问密码以管理端口转发与节点监控</p>
+            </div>
+            <div class="card-body">
+                <label class="field-label" for="password" data-i18n="login.pwdLabel">ACCESS PASSWORD</label>
+                <div class="input-wrap">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="4" y="11" width="16" height="10"></rect>
+                        <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+                    </svg>
+                    <input type="password" id="password" autocomplete="current-password" placeholder="请输入登录密码" autofocus>
+                </div>
+                <button class="login-btn" id="loginBtn" type="button">
+                    <span class="lbl" id="loginBtnText" data-i18n="login.btn">登录面板</span>
+                    <span class="arr" aria-hidden="true">&rarr;</span>
+                </button>
+                <div class="error-msg" id="errorMsg" role="alert"></div>
+            </div>
+            <ul class="cap-list">
+                <li><span class="sq"></span><span data-i18n="login.cap1">IPv4 / IPv6 双栈 nftables 端口转发与配额计费</span></li>
+                <li><span class="sq"></span><span data-i18n="login.cap2">Realm 隧道与多节点远程配置编排</span></li>
+                <li><span class="sq"></span><span data-i18n="login.cap3">24h 逐小时流量监测与 Telegram 告警</span></li>
+            </ul>
+        </section>
+    </main>
 
-        <button class="login-btn" id="loginBtn" data-i18n="login.btn">登 录</button>
-        <div class="error-msg" id="errorMsg"></div>
-    </div>
+    <footer class="foot">
+        <span>FORWARD CONSOLE</span>
+        <span data-i18n="login.foot">LOCAL SESSION · CSRF PROTECTED</span>
+    </footer>
 
     <script>
-        // 登录页 i18n（轻量级，与主页共享 localStorage 偏好）
-        const loginI18n = {
-            zh: { 'login.title': 'nftables 转发面板', 'login.subtitle': '请输入密码以登录管理面板', 'login.btn': '登 录',
-                  'login.logging': '登录中...', 'login.pwdEmpty': '请输入密码', 'login.fail': '登录失败', 'login.netErr': '网络错误，请重试',
-                  'login.placeholder': '请输入登录密码' },
-            en: { 'login.title': 'nftables Forward Panel', 'login.subtitle': 'Enter password to access the management panel', 'login.btn': 'Login',
-                  'login.logging': 'Logging in...', 'login.pwdEmpty': 'Please enter password', 'login.fail': 'Login failed', 'login.netErr': 'Network error, please retry',
-                  'login.placeholder': 'Enter login password' }
-        };
-        let lang = localStorage.getItem('nft_lang') || 'zh';
-        function lt(key) { return (loginI18n[lang] && loginI18n[lang][key]) || loginI18n.zh[key] || key; }
-        function applyLoginI18n() {
-            document.querySelectorAll('[data-i18n]').forEach(el => {
-                const k = el.getAttribute('data-i18n');
-                const v = lt(k); if (v !== k) el.textContent = v;
-            });
-            document.getElementById('password').placeholder = lt('login.placeholder');
-            const btn = document.getElementById('langToggleBtn');
-            if (btn) btn.textContent = lang === 'zh' ? 'EN' : '中文';
-        }
-        document.getElementById('langToggleBtn').addEventListener('click', () => {
-            lang = lang === 'zh' ? 'en' : 'zh';
-            localStorage.setItem('nft_lang', lang);
-            applyLoginI18n();
-        });
-        applyLoginI18n();
-
-        const passwordInput = document.getElementById('password');
-        const loginBtn = document.getElementById('loginBtn');
-        const errorMsg = document.getElementById('errorMsg');
-
-        async function doLogin() {
-            const pwd = passwordInput.value.trim();
-            if (!pwd) { errorMsg.textContent = lt('login.pwdEmpty'); return; }
-
-            loginBtn.disabled = true;
-            loginBtn.textContent = lt('login.logging');
-            errorMsg.textContent = '';
-
-            try {
-                const res = await fetch('/login', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ password: pwd })
-                });
-                const data = await res.json();
-                if (res.ok) {
-                    window.location.href = '/';
-                } else {
-                    errorMsg.textContent = data.error || lt('login.fail');
+        (function () {
+            const loginI18n = {
+                zh: {
+                    'login.eyebrow': 'OPERATOR ACCESS:',
+                    'login.title': 'nftables 转发面板',
+                    'login.subtitle': '请输入访问密码以管理端口转发与节点监控',
+                    'login.pwdLabel': '访问密码',
+                    'login.btn': '登录面板',
+                    'login.logging': '登录中...',
+                    'login.pwdEmpty': '请输入密码',
+                    'login.fail': '登录失败',
+                    'login.netErr': '网络错误，请重试',
+                    'login.placeholder': '请输入登录密码',
+                    'login.cap1': 'IPv4 / IPv6 双栈 nftables 端口转发与配额计费',
+                    'login.cap2': 'Realm 隧道与多节点远程配置编排',
+                    'login.cap3': '24h 逐小时流量监测与 Telegram 告警',
+                    'login.foot': '本地会话 · CSRF 保护',
+                    'theme.dark': '暗色',
+                    'theme.light': '浅色',
+                    'theme.system': '系统'
+                },
+                en: {
+                    'login.eyebrow': 'OPERATOR ACCESS:',
+                    'login.title': 'nftables Forward Panel',
+                    'login.subtitle': 'Enter password to manage forwarding rules and nodes',
+                    'login.pwdLabel': 'ACCESS PASSWORD',
+                    'login.btn': 'SIGN IN',
+                    'login.logging': 'SIGNING IN...',
+                    'login.pwdEmpty': 'Please enter password',
+                    'login.fail': 'Login failed',
+                    'login.netErr': 'Network error, please retry',
+                    'login.placeholder': 'Enter login password',
+                    'login.cap1': 'Dual-stack IPv4 / IPv6 nftables forwarding & quotas',
+                    'login.cap2': 'Realm tunnels & multi-node remote config sync',
+                    'login.cap3': '24h hourly telemetry & Telegram alerts',
+                    'login.foot': 'LOCAL SESSION · CSRF PROTECTED',
+                    'theme.dark': 'DARK',
+                    'theme.light': 'LIGHT',
+                    'theme.system': 'AUTO'
                 }
-            } catch (e) {
-                errorMsg.textContent = lt('login.netErr');
-            } finally {
-                loginBtn.disabled = false;
-                loginBtn.textContent = lt('login.btn');
-            }
-        }
+            };
 
-        loginBtn.addEventListener('click', doLogin);
-        passwordInput.addEventListener('keydown', e => {
-            if (e.key === 'Enter') doLogin();
-        });
+            let lang = localStorage.getItem('nft_lang') || 'zh';
+            let themePref = localStorage.getItem('nft_theme') || 'dark';
+            const order = ['dark', 'light', 'system'];
+
+            function lt(key) {
+                return (loginI18n[lang] && loginI18n[lang][key]) || loginI18n.zh[key] || key;
+            }
+
+            function applyTheme() {
+                const light = themePref === 'light' || (themePref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+                document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark');
+                const tBtn = document.getElementById('themeToggleBtn');
+                if (tBtn) tBtn.textContent = lt('theme.' + themePref);
+            }
+
+            function applyI18n() {
+                document.querySelectorAll('[data-i18n]').forEach(el => {
+                    const k = el.getAttribute('data-i18n');
+                    const v = lt(k);
+                    if (v !== k) el.textContent = v;
+                });
+                const pwd = document.getElementById('password');
+                if (pwd) pwd.placeholder = lt('login.placeholder');
+                const lBtn = document.getElementById('langToggleBtn');
+                if (lBtn) lBtn.textContent = lang === 'zh' ? 'EN' : '中文';
+                applyTheme();
+            }
+
+            document.getElementById('langToggleBtn').addEventListener('click', () => {
+                lang = lang === 'zh' ? 'en' : 'zh';
+                localStorage.setItem('nft_lang', lang);
+                applyI18n();
+            });
+
+            document.getElementById('themeToggleBtn').addEventListener('click', () => {
+                themePref = order[(order.indexOf(themePref) + 1) % order.length];
+                localStorage.setItem('nft_theme', themePref);
+                applyTheme();
+            });
+
+            if (window.matchMedia) {
+                window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+                    if (themePref === 'system') applyTheme();
+                });
+            }
+
+            applyI18n();
+
+            const passwordInput = document.getElementById('password');
+            const loginBtn = document.getElementById('loginBtn');
+            const loginBtnText = document.getElementById('loginBtnText');
+            const errorMsg = document.getElementById('errorMsg');
+
+            async function doLogin() {
+                const pwd = passwordInput.value.trim();
+                if (!pwd) {
+                    errorMsg.textContent = lt('login.pwdEmpty');
+                    return;
+                }
+                loginBtn.disabled = true;
+                loginBtnText.textContent = lt('login.logging');
+                errorMsg.textContent = '';
+
+                try {
+                    const res = await fetch('/login', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ password: pwd })
+                    });
+                    let data = {};
+                    try { data = await res.json(); } catch {}
+                    if (res.ok) {
+                        window.location.href = '/';
+                    } else {
+                        errorMsg.textContent = data.error || lt('login.fail');
+                    }
+                } catch {
+                    errorMsg.textContent = lt('login.netErr');
+                } finally {
+                    loginBtn.disabled = false;
+                    loginBtnText.textContent = lt('login.btn');
+                }
+            }
+
+            loginBtn.addEventListener('click', doLogin);
+            passwordInput.addEventListener('keydown', e => {
+                if (e.key === 'Enter') doLogin();
+            });
+        })();
     </script>
 </body>
 </html>

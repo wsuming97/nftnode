@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -120,6 +122,26 @@ func ValidateQuotaGB(q float64) bool {
 
 func ValidateResetDay(d int) bool {
 	return d >= 0 && d <= 31
+}
+
+// NormalizeGroup trims surrounding whitespace and validates a rule group label:
+// empty is allowed; otherwise <=32 runes consisting only of letters (including CJK),
+// digits, ASCII space, '-', '_', and '.'.
+func NormalizeGroup(s string) (string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return "", true
+	}
+	if utf8.RuneCountInString(trimmed) > 32 {
+		return "", false
+	}
+	for _, r := range trimmed {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return "", false
+	}
+	return trimmed, true
 }
 
 // ValidateSS2022Key verifies Shadowsocks 2022 PSK length (16 bytes for aes-128, 32 bytes for aes-256/chacha20).

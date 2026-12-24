@@ -32,7 +32,7 @@ jobs:
         run: |
           mkdir -p ../dist
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "../dist/nft-panel" .
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.Version=${GITHUB_REF_NAME}" -o "../dist/nft-panel" .
             tar -C ../dist -czf "../dist/nft-panel-linux-${arch}.tar.gz" nft-panel
             rm -f ../dist/nft-panel
           done

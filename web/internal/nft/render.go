@@ -101,7 +101,10 @@ func RenderConfig(rules []ForwardRule) []byte {
 
 	buf.WriteString("    }\n\n")
 
-	// 2. forward chain: ct mark based bidirectional accounting + drop for disabled/quota-blocked rules.
+	// 2. forward chain: ct mark + ct direction based accounting (original=up, reply=down)
+	// plus drop for both quota-blocked ("blocked_<port>") and manually paused ("paused_<port>") rules.
+	// Manual pause skips prerouting (blocks new connections) AND drops in forward (immediately cuts
+	// established TCP/UDP conntrack sessions so traffic cannot leak past policy accept).
 	// Never use flowtable offload here because flowtable bypasses the forward hook and breaks accounting/blocking.
 	buf.WriteString("    chain forward {\n")
 	buf.WriteString("        type filter hook forward priority 0; policy accept;\n\n")
@@ -115,7 +118,11 @@ func RenderConfig(rules []ForwardRule) []byte {
 		}
 
 		if !rule.Enabled {
-			fmt.Fprintf(&buf, "        ct mark %s drop comment \"blocked_%s\"\n", mark, lport)
+			if rule.DisabledReason == "manual" {
+				fmt.Fprintf(&buf, "        ct mark %s drop comment \"paused_%s\"\n", mark, lport)
+			} else {
+				fmt.Fprintf(&buf, "        ct mark %s drop comment \"blocked_%s\"\n", mark, lport)
+			}
 			continue
 		}
 
@@ -123,7 +130,8 @@ func RenderConfig(rules []ForwardRule) []byte {
 		if net.ParseIP(targetIP) == nil && (rule.LastResolvedIP == "" || net.ParseIP(rule.LastResolvedIP) == nil) {
 			continue
 		}
-		fmt.Fprintf(&buf, "        ct mark %s counter comment \"fwd_%s\"\n", mark, lport)
+		fmt.Fprintf(&buf, "        ct mark %s ct direction original counter comment \"fwd_%s:up\"\n", mark, lport)
+		fmt.Fprintf(&buf, "        ct mark %s ct direction reply counter comment \"fwd_%s:down\"\n", mark, lport)
 	}
 
 	buf.WriteString("    }\n\n")

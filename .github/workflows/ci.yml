@@ -5,6 +5,7 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
   workflow_call:
 
 permissions:
@@ -60,13 +61,13 @@ jobs:
 
       - name: Bash Syntax Check
         run: |
-          for f in lib/common.sh *.sh; do
+          for f in lib/common.sh *.sh scripts/*.sh; do
             echo "Checking syntax: $f"
             bash -n "$f"
           done
 
       - name: ShellCheck
-        run: shellcheck -S warning lib/common.sh *.sh
+        run: shellcheck -S warning lib/common.sh *.sh scripts/*.sh
 
       - name: Offline Package Build & Install Contract Verification
         run: |
@@ -120,9 +121,11 @@ jobs:
           EOF
           cat > "$WORK/rules.json" <<'EOF'
           [
-            {"id":"r1","local_port":"2222","remote_addr":"198.51.100.1","remote_port":"443","enabled":true,"used_bytes":0,"quota_gb":10,"schema_version":2},
-            {"id":"r2","local_port":"2223","remote_addr":"198.51.100.1","remote_port":"443","enabled":true,"used_bytes":0,"quota_gb":10,"schema_version":2},
-            {"id":"r3","local_port":"2224","remote_addr":"198.51.100.2","remote_port":"443","enabled":false,"disabled_reason":"quota","used_bytes":100,"quota_gb":1,"schema_version":2}
+            {"id":"r1","local_port":"2222","remote_addr":"198.51.100.1","remote_port":"443","enabled":true,"disabled_reason":"","used_bytes":0,"quota_gb":10,"schema_version":2},
+            {"id":"r2","local_port":"2223","remote_addr":"198.51.100.1","remote_port":"443","enabled":true,"disabled_reason":"","used_bytes":0,"quota_gb":10,"schema_version":2},
+            {"id":"r3","local_port":"2224","remote_addr":"198.51.100.2","remote_port":"443","enabled":false,"disabled_reason":"quota","used_bytes":100,"quota_gb":1,"schema_version":2},
+            {"id":"r4","local_port":"2225","remote_addr":"198.51.100.3","remote_port":"443","enabled":false,"disabled_reason":"manual","used_bytes":0,"quota_gb":10,"schema_version":2},
+            {"id":"r5","local_port":"2226","remote_addr":"unresolved.invalid","remote_port":"443","enabled":true,"disabled_reason":"","used_bytes":0,"quota_gb":10,"schema_version":2}
           ]
           EOF
           # Generate nft config using shell contract and verify in isolated netns
@@ -177,10 +180,45 @@ jobs:
             exit 1
           fi
           sudo ip netns exec nft-ci-test nft list table inet host_guard >/dev/null
-          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -q 'ct mark 0x000108ae counter'
-          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -q 'ct mark 0x000108af counter'
-          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -q 'ct mark 0x000108b0 drop'
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -Eq 'ct mark 0x000108ae ct direction original counter packets [0-9]+ bytes [0-9]+ comment "fwd_2222:up"'
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -Eq 'ct mark 0x000108ae ct direction reply counter packets [0-9]+ bytes [0-9]+ comment "fwd_2222:down"'
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -Eq 'ct mark 0x000108af ct direction original counter packets [0-9]+ bytes [0-9]+ comment "fwd_2223:up"'
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -Eq 'ct mark 0x000108af ct direction reply counter packets [0-9]+ bytes [0-9]+ comment "fwd_2223:down"'
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -q 'ct mark 0x000108b0 drop comment "blocked_2224"'
+          sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -q 'ct mark 0x000108b1 drop comment "paused_2225"'
+          ! sudo ip netns exec nft-ci-test nft list chain inet nft_forward prerouting | grep -q '2225'
+          ! sudo ip netns exec nft-ci-test nft list chain inet nft_forward prerouting | grep -q '2226'
+          ! sudo ip netns exec nft-ci-test nft list chain inet nft_forward forward | grep -q '0x000108b2'
           sudo ip netns exec nft-ci-test nft list chain inet nft_forward postrouting | grep -q '0x00010000'
+
+          # Cross-check Shell vs Go RenderConfig output on identical rules.json via package test helper
+          NFT_TEST_RENDER_INPUT="$WORK/rules.json" NFT_TEST_RENDER_OUTPUT="$WORK/go-render.nft" \
+            go -C web test -count=1 -run '^TestHelperRenderRulesJSON$' ./internal/nft
+          python3 - "$WORK/nftables.d/nft-forward.nft" "$WORK/go-render.nft" <<'PY'
+          import sys
+
+          def norm(path):
+              lines = []
+              with open(path, "r", encoding="utf-8") as f:
+                  for raw in f:
+                      s = raw.strip()
+                      if not s or s.startswith("#"):
+                          continue
+                      lines.append(s)
+              return lines
+
+          sh_lines = norm(sys.argv[1])
+          go_lines = norm(sys.argv[2])
+          if sh_lines != go_lines:
+              print("SHELL vs GO RENDER MISMATCH", file=sys.stderr)
+              print("--- shell ---\n" + "\n".join(sh_lines), file=sys.stderr)
+              print("--- go ---\n" + "\n".join(go_lines), file=sys.stderr)
+              sys.exit(1)
+          print(f"Shell and Go render output match exactly ({len(sh_lines)} statements).")
+          PY
+
+      - name: Verify Live TCP/UDP Manual Pause Cutoff in Isolated NetNS
+        run: sudo bash scripts/verify-netns-pause.sh
 
       - name: Verify Cross-Process Flock Between Precompiled Go Store and Shell lib/common.sh
         run: |

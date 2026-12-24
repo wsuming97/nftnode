@@ -104,3 +104,38 @@ func TestQuotaResetAndSanitize(t *testing.T) {
 		t.Errorf("SanitizeForNft leaked unsafe chars: %q", got)
 	}
 }
+
+func TestNormalizeGroup(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"  香港节点-01 ", "香港节点-01"},
+		{"US_East.v2 Prod", "US_East.v2 Prod"},
+		{"一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二", "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二"}, // 32 runes
+	}
+	for _, tc := range valid {
+		got, ok := NormalizeGroup(tc.in)
+		if !ok || got != tc.want {
+			t.Errorf("NormalizeGroup(%q) = (%q, %v), want (%q, true)", tc.in, got, ok, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三", // 33 runes
+		"a12345678901234567890123456789012", // 33 ASCII chars
+		"<script>alert(1)</script>",
+		"group/sub",
+		"group\nline",
+		"group\ttab",
+		`group"quote`,
+		"group;drop",
+	}
+	for _, in := range invalid {
+		if got, ok := NormalizeGroup(in); ok {
+			t.Errorf("NormalizeGroup(%q) unexpectedly succeeded with %q", in, got)
+		}
+	}
+}

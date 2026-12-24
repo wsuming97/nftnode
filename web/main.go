@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"os/signal"
+	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 	"time"
@@ -23,8 +25,23 @@ import (
 	"nftables-forward/web/internal/node"
 	"nftables-forward/web/internal/notify"
 	"nftables-forward/web/internal/realm"
+	"nftables-forward/web/internal/sysstat"
+	"nftables-forward/web/internal/traffic"
 	"nftables-forward/web/internal/validation"
 )
+
+// Version can be overridden at build time via -ldflags "-X main.Version=vX.Y.Z".
+var Version = "dev"
+
+func resolvePanelVersion() string {
+	if Version != "" && Version != "dev" {
+		return Version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
 
 //go:embed templates/*
 var templatesFS embed.FS
@@ -63,6 +80,18 @@ func main() {
 	if err := nftMgr.Load(); err != nil {
 		log.Fatalf("无法加载转发规则: %v", err)
 	}
+
+	hourlyPath := filepath.Join(filepath.Dir(snap.Nftables.RulesPath), "traffic_hourly.json")
+	trafficStore := traffic.NewHourlyStore(hourlyPath)
+	if err := trafficStore.Load(); err != nil {
+		log.Printf("加载逐小时流量历史失败（将从空历史开始）: %v", err)
+	}
+	nftMgr.SetTrafficDeltaHook(func(now time.Time, perRule map[string]uint64) {
+		if err := trafficStore.RecordDeltas(now, perRule); err != nil {
+			log.Printf("保存逐小时流量历史失败: %v", err)
+		}
+	})
+	sysCollector := sysstat.NewCollector()
 
 	realmMgr := realm.NewManager(snap.Realm.ConfigPath, snap.Realm.RulesPath, runner)
 	if err := realmMgr.Load(); err != nil {
@@ -109,6 +138,9 @@ func main() {
 		Applier:     node.NewRemoteConfigApplier(runner),
 		TG:          tg,
 		GFW:         gfw,
+		Traffic:     trafficStore,
+		SysStat:     sysCollector,
+		Version:     resolvePanelVersion(),
 		PublicIP:    node.NewPublicIPCache(10 * time.Minute),
 		Runner:      runner,
 		LoginRL:     loginRL,
@@ -165,6 +197,9 @@ func main() {
 		_ = mainSrv.Shutdown(shutCtx)
 		if redirectSrv != nil {
 			_ = redirectSrv.Shutdown(shutCtx)
+		}
+		if err := nftMgr.FlushCounters(shutCtx); err != nil {
+			log.Printf("退出前结算流量失败: %v", err)
 		}
 	}()
 
