@@ -175,14 +175,13 @@ check_sni_compatibility() {
         fi
     else
         # 可选辅助诊断（仅用于展示失败原因提示，绝不回写主连接判定变量）
-        local fb_out="" fb_rc=0 fb_code="000" fb_ver="-" fb_verify="unknown" fb_app="0" fb_redir="" fb_ip=""
+        local fb_out="" fb_rc=0 fb_code="000" fb_ver="-" fb_verify="unknown" fb_redir="" fb_ip=""
         fb_out="$(curl -sS -o /dev/null --proto '=https' --http2 \
             --connect-timeout "$conn_timeout" --max-time "$probe_timeout" \
             -w '%{http_code}|%{http_version}|%{ssl_verify_result}|%{time_appconnect}|%{redirect_url}|%{remote_ip}\n' \
             "https://${domain}/" 2>/dev/null)" || fb_rc=$?
         if [[ -n "$fb_out" ]]; then
-            # shellcheck disable=SC2034
-            IFS='|' read -r fb_code fb_ver fb_verify _fb_app fb_redir fb_ip <<<"$fb_out"
+            IFS='|' read -r fb_code fb_ver fb_verify _ fb_redir fb_ip <<<"$fb_out"
             [[ -n "$fb_ip" && "$dns_ok" == "false" ]] && { dns_ok="true"; dns_ip="$fb_ip"; }
             diag_note="辅助探测(不参与通过判定): rc=${fb_rc}, HTTP=${fb_code}, ver=${fb_ver}, verify=${fb_verify}"
             [[ -n "$fb_redir" ]] && diag_note="${diag_note}, redirect=${fb_redir}"
