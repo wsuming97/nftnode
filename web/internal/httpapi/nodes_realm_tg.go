@@ -181,7 +181,7 @@ func (s *Server) handleAddRealmRule(c *gin.Context) {
 	created, err := s.RealmMgr.AddRule(c.Request.Context(), rule, s.NftMgr.HasLocalPort)
 	if err != nil {
 		switch {
-		case errors.Is(err, realm.ErrPortConflict):
+		case errors.Is(err, realm.ErrPortConflict), errors.Is(err, realm.ErrEngineUninstalled):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		default:
 			if isValidationErr(err) {
@@ -198,11 +198,14 @@ func (s *Server) handleAddRealmRule(c *gin.Context) {
 func (s *Server) handleDeleteRealmRule(c *gin.Context) {
 	id := c.Param("id")
 	if err := s.RealmMgr.DeleteRule(c.Request.Context(), id); err != nil {
-		if errors.Is(err, realm.ErrRuleNotFound) {
+		switch {
+		case errors.Is(err, realm.ErrRuleNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-			return
+		case errors.Is(err, realm.ErrEngineUninstalled):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "配置应用失败: " + err.Error()})
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "配置应用失败: " + err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "Realm 规则已删除"})

@@ -102,6 +102,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq nftables jq util-linux iproute2 python3
 
+      - name: Verify Isolated Menu, Uninstall Safety, Realm Lifecycle & SNI Checks (Real jq/flock)
+        run: bash scripts/test-menu-uninstall-sni.sh
+
       # Scope note: validates config syntax/load, rule emission, and unrelated table preservation
       # inside an isolated netns. Does NOT generate live traffic, verify byte counter increments,
       # or test long-lived connection termination on quota block.

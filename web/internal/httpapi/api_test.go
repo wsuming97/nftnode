@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,6 +73,10 @@ func newTestServer(t *testing.T, httpsEnabled bool) (*gin.Engine, *Server, strin
 	})
 	realmMgr := realm.NewManager(cfg.Realm.ConfigPath, cfg.Realm.RulesPath, runner)
 	_ = realmMgr.Load()
+	portMu := &sync.Mutex{}
+	nftMgr.SetPortCoordLock(portMu)
+	realmMgr.SetPortCoordLock(portMu)
+	nftMgr.SetExternalPortChecker(realmMgr.HasListenPort)
 
 	applier := node.NewRemoteConfigApplier(runner)
 	applier.SetProbeDelaysForTest([]time.Duration{time.Millisecond})
