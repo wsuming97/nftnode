@@ -842,15 +842,20 @@ assert_file_exists "realm DELETE keeps shared dir marker" "$REALM_UNINSTALLED_FL
 
     # 7.10 调用真实 configure_xray 与 generate_client_config（全部模拟值），验证 dest/serverNames/SNI/分享链接一致
     export MOCK_XRAY_ACTIVE=1
+    # shellcheck disable=SC2034
     SERVER_IP="203.0.113.55"
-    ADDRESS_MODE="ip"
+    # shellcheck disable=SC2034
     PORT_NUMBER="443"
+    # shellcheck disable=SC2034
     SERVER_SNI="www.nvidia.com"
+    # shellcheck disable=SC2034
     UUID="00000000-0000-4000-8000-000000000001"
+    # shellcheck disable=SC2034
     SHORT_ID="01020304"
+    # shellcheck disable=SC2034
     RE_PRIVATE_KEY="TEST_PRIV_KEY_000000000000000000000000000000"
+    # shellcheck disable=SC2034
     RE_PUBLIC_KEY="TEST_PUB_KEY_0000000000000000000000000000000"
-    NODE_REMARK="mock-node"
     configure_xray >/dev/null 2>&1
     generate_client_config >/dev/null 2>&1
     [[ -f "$XRAY_CONF" && -f "$XRAY_CLIENT_CONF" ]] || { echo "FAIL xray/client configs missing" >&2; exit 1; }
@@ -1045,15 +1050,17 @@ rm -f -- "${MOCK_STATE}/nft_loaded"
 export MOCK_NFT_TABLE_LOADED=1
 assert_contains "residual running nft status distinguished" "$(get_nft_status)" "未安装/运行中(残留)"
 
-# 缺少 jq 时拒绝覆盖有效 NFT_CONF
+# 缺少 jq 时拒绝覆盖有效 NFT_CONF（在子 shell 覆写 command_exists 屏蔽系统 /usr/bin/jq）
 rm -f -- "$NFT_UNINSTALLED_FLAG"
 printf 'VALID_NFT_NO_JQ\n' > "$NFT_CONF"
-NO_JQ_BIN="${TMP_ROOT}/no-jq-bin"
-mkdir -p "$NO_JQ_BIN"
-cp -p "$MOCK_BIN"/* "$NO_JQ_BIN/"
-rm -f -- "${NO_JQ_BIN}/jq"
 rc_nojq=0
-PATH="${NO_JQ_BIN}:/usr/bin:/bin" generate_and_apply_nft >/dev/null 2>&1 || rc_nojq=$?
+(
+    command_exists() {
+        [[ "$1" == "jq" ]] && return 1
+        command -v "$1" >/dev/null 2>&1
+    }
+    generate_and_apply_nft >/dev/null 2>&1
+) || rc_nojq=$?
 assert_eq "missing jq blocks nft apply" "1" "$([[ "$rc_nojq" -ne 0 ]] && echo 1 || echo 0)"
 assert_eq "missing jq keeps existing NFT_CONF" "VALID_NFT_NO_JQ" "$(cat "$NFT_CONF")"
 
