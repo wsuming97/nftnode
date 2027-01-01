@@ -37,9 +37,37 @@ var ValidSSMethods = map[string]bool{
 	"plain":                         true, "none": true,
 }
 
-func ValidatePort(s string) bool {
+// NormalizePort strictly accepts ASCII decimal digits only (no +, -, whitespace),
+// verifies 1..65535, and returns the canonical decimal string without leading zeros.
+func NormalizePort(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", false
+		}
+	}
 	p, err := strconv.Atoi(s)
-	return err == nil && p >= 1 && p <= 65535
+	if err != nil || p < 1 || p > 65535 {
+		return "", false
+	}
+	return strconv.Itoa(p), true
+}
+
+func ValidatePort(s string) bool {
+	_, ok := NormalizePort(s)
+	return ok
+}
+
+// PortsEqual compares two port strings numerically when both are valid decimal ports.
+func PortsEqual(a, b string) bool {
+	na, oka := NormalizePort(a)
+	nb, okb := NormalizePort(b)
+	if oka && okb {
+		return na == nb
+	}
+	return a == b
 }
 
 func ValidatePortInt(p int) bool {

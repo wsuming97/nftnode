@@ -36,28 +36,157 @@ _load_common() {
 }
 _load_common
 
-trap cleanup_temp_dirs EXIT
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    trap cleanup_temp_dirs EXIT
+fi
 
-# --- 路径定义（与 Web 面板 web/main.go 共享契约） ---
-NFT_DIR="/root/.nft-forward"
-RULES_FILE="${NFT_DIR}/rules.json"
-REALM_RULES_FILE="${NFT_DIR}/realm_rules.json"
-NFT_CONF_DIR="/etc/nftables.d"
-NFT_CONF="${NFT_CONF_DIR}/nft-forward.nft"
-SYSTEM_NFT_CONF="/etc/nftables.conf"
-PANEL_DIR="/root/nft-forward/web"
-PANEL_BIN="${PANEL_DIR}/nft_panel"
-PANEL_SERVICE="/etc/systemd/system/nft-panel.service"
+# --- 路径定义（与 Web 面板 web/main.go 共享契约；支持环境变量覆写用于隔离测试） ---
+NFT_DIR="${NFT_DIR:-/root/.nft-forward}"
+RULES_FILE="${RULES_FILE:-${NFT_DIR}/rules.json}"
+REALM_RULES_FILE="${REALM_RULES_FILE:-${NFT_DIR}/realm_rules.json}"
+NFT_UNINSTALLED_FLAG="${NFT_UNINSTALLED_FLAG:-${NFT_DIR}/.nft-uninstalled}"
+REALM_UNINSTALLED_FLAG="${REALM_UNINSTALLED_FLAG:-${NFT_DIR}/.realm-uninstalled}"
+NFT_CONF_DIR="${NFT_CONF_DIR:-/etc/nftables.d}"
+NFT_CONF="${NFT_CONF:-${NFT_CONF_DIR}/nft-forward.nft}"
+SYSTEM_NFT_CONF="${SYSTEM_NFT_CONF:-/etc/nftables.conf}"
+SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.conf}"
+SYSCTL_D_FILE="${SYSCTL_D_FILE:-/etc/sysctl.d/99-nft-forward.conf}"
+REALM_BIN="${REALM_BIN:-/usr/local/bin/realm}"
+REALM_CONF_DIR="${REALM_CONF_DIR:-/etc/realm}"
+REALM_CONF="${REALM_CONF:-${REALM_CONF_DIR}/config.toml}"
+REALM_SERVICE="${REALM_SERVICE:-/etc/systemd/system/realm.service}"
+PANEL_DIR="${PANEL_DIR:-/root/nft-forward/web}"
+PANEL_BIN="${PANEL_BIN:-${PANEL_DIR}/nft_panel}"
+PANEL_SERVICE="${PANEL_SERVICE:-/etc/systemd/system/nft-panel.service}"
 
 # 已知的代理服务列表（运行子安装脚本时保护不被意外停止）
 PROXY_SERVICES=("xray" "shadowsocks" "caddy")
 
-# --- 状态检测函数 ---
-get_nft_status() {
-    if command_exists nft && nft list table inet nft_forward >/dev/null 2>&1; then
-        printf '%b运行中%b' "$GREEN" "$PLAIN"
+# --- 引擎安装/运行与规则统计检测函数 ---
+is_nft_running() {
+    command_exists nft && nft list table inet nft_forward >/dev/null 2>&1
+}
+
+is_nft_installed() {
+    if [[ -f "$NFT_UNINSTALLED_FLAG" ]]; then
+        return 1
+    fi
+    if is_nft_running; then
+        return 0
+    fi
+    command_exists nft && { [[ -f "$NFT_CONF" ]] || [[ -f "${NFT_DIR}/.state-nft-include" ]]; }
+}
+
+is_realm_running() {
+    command_exists systemctl && systemctl is-active --quiet realm 2>/dev/null
+}
+
+is_realm_installed() {
+    if [[ -f "$REALM_UNINSTALLED_FLAG" ]]; then
+        return 1
+    fi
+    [[ -x "$REALM_BIN" && -f "$REALM_SERVICE" ]]
+}
+
+# --- 规则文件校验与统计 ---
+validate_json_rules_file() {
+    local file="$1"
+    if ! command_exists jq; then
+        return 2
+    fi
+    if [[ ! -f "$file" ]]; then
+        return 0
+    fi
+    jq -e 'type == "array"' "$file" >/dev/null 2>&1
+}
+
+# 输出 "total enabled disabled"；文件存在但 jq 缺失或 JSON 损坏时返回非零并输出 "ERR"
+count_nft_rules() {
+    if [[ ! -f "$RULES_FILE" ]]; then
+        printf '0 0 0\n'
+        return 0
+    fi
+    if ! command_exists jq; then
+        printf 'ERR\n'
+        return 1
+    fi
+    local out=""
+    if ! out="$(jq -r '
+        if type == "array" then
+            (length) as $t |
+            ([.[] | select(.enabled != false)] | length) as $e |
+            "\($t) \($e) \($t - $e)"
+        else
+            error("not array")
+        end
+    ' "$RULES_FILE" 2>/dev/null)"; then
+        printf 'ERR\n'
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+# 输出 "total enabled disabled"；文件存在但 jq 缺失或 JSON 损坏时返回非零并输出 "ERR"
+count_realm_rules() {
+    if [[ ! -f "$REALM_RULES_FILE" ]]; then
+        printf '0 0 0\n'
+        return 0
+    fi
+    if ! command_exists jq; then
+        printf 'ERR\n'
+        return 1
+    fi
+    local out=""
+    if ! out="$(jq -r '
+        if type == "array" then
+            (length) as $t |
+            ([.[] | select(.enabled != false)] | length) as $e |
+            "\($t) \($e) \($t - $e)"
+        else
+            error("not array")
+        end
+    ' "$REALM_RULES_FILE" 2>/dev/null)"; then
+        printf 'ERR\n'
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+_format_rule_summary() {
+    local total="$1" enabled="$2" disabled="$3"
+    if [[ "$total" == "ERR" ]]; then
+        printf '规则文件异常'
+    elif [[ "$total" -eq 0 ]]; then
+        printf '规则: 0'
     else
-        printf '%b未运行%b' "$RED" "$PLAIN"
+        printf '规则: %d启用/%d禁用' "$enabled" "$disabled"
+    fi
+}
+
+get_nft_status() {
+    local raw="" t="0" e="0" d="0" rsum=""
+    if raw="$(count_nft_rules)"; then
+        read -r t e d <<<"$raw"
+        rsum="$(_format_rule_summary "$t" "$e" "$d")"
+    else
+        t="ERR"
+        rsum="$(_format_rule_summary "ERR" 0 0)"
+    fi
+
+    if is_nft_installed; then
+        if is_nft_running; then
+            printf '%b已安装/运行中%b (%s)' "$GREEN" "$PLAIN" "$rsum"
+        else
+            printf '%b已安装/已停止%b (%s)' "$YELLOW" "$PLAIN" "$rsum"
+        fi
+    elif is_nft_running; then
+        printf '%b未安装/运行中(残留)%b (%s)' "$YELLOW" "$PLAIN" "$rsum"
+    elif [[ "$t" == "ERR" ]]; then
+        printf '%b未安装/已停止%b (%s)' "$RED" "$PLAIN" "$rsum"
+    elif [[ "$t" -gt 0 ]]; then
+        printf '%b未安装/已停止%b (保留 %d 条规则)' "$RED" "$PLAIN" "$t"
+    else
+        printf '%b未安装/已停止%b' "$RED" "$PLAIN"
     fi
 }
 
@@ -72,13 +201,52 @@ get_panel_status() {
 }
 
 get_realm_status() {
-    if [[ ! -f /usr/local/bin/realm ]]; then
-        printf '%b未安装%b' "$RED" "$PLAIN"
-    elif systemctl is-active --quiet realm 2>/dev/null; then
-        printf '%b运行中%b' "$GREEN" "$PLAIN"
+    local raw="" t="0" e="0" d="0" rsum=""
+    if raw="$(count_realm_rules)"; then
+        read -r t e d <<<"$raw"
+        rsum="$(_format_rule_summary "$t" "$e" "$d")"
     else
-        printf '%b已安装但未启动%b' "$YELLOW" "$PLAIN"
+        t="ERR"
+        rsum="$(_format_rule_summary "ERR" 0 0)"
     fi
+
+    if is_realm_installed; then
+        if is_realm_running; then
+            printf '%b已安装/运行中%b (%s)' "$GREEN" "$PLAIN" "$rsum"
+        else
+            printf '%b已安装/已停止%b (%s)' "$YELLOW" "$PLAIN" "$rsum"
+        fi
+    elif is_realm_running; then
+        printf '%b未安装/运行中(残留)%b (%s)' "$YELLOW" "$PLAIN" "$rsum"
+    elif [[ "$t" == "ERR" ]]; then
+        printf '%b未安装/已停止%b (%s)' "$RED" "$PLAIN" "$rsum"
+    elif [[ "$t" -gt 0 ]]; then
+        printf '%b未安装/已停止%b (保留 %d 条规则)' "$RED" "$PLAIN" "$t"
+    else
+        printf '%b未安装/已停止%b' "$RED" "$PLAIN"
+    fi
+}
+
+# 双向检查 nftables 与 Realm 监听端口冲突（按十进制数值规范化端口，防前导零绕过）
+check_cross_engine_port_conflicts() {
+    if [[ ! -f "$RULES_FILE" || ! -f "$REALM_RULES_FILE" ]] || ! command_exists jq; then
+        return 1
+    fi
+    local conflicts=""
+    conflicts="$(jq -rn --slurpfile nft "$RULES_FILE" --slurpfile realm "$REALM_RULES_FILE" '
+        def norm:
+            tostring |
+            if test("^[0-9]+$") then (sub("^0+"; "") | if length == 0 then "0" else . end) else empty end |
+            select((tonumber >= 1) and (tonumber <= 65535));
+        [($nft[0] | if type=="array" then . else [] end)[] | (.local_port // "" | norm)] as $np |
+        [($realm[0] | if type=="array" then . else [] end)[] | (.listen_port // "" | norm)] as $rp |
+        [$np[] | select(. as $p | $rp | index($p))] | unique | .[]
+    ' 2>/dev/null || true)"
+    if [[ -n "$conflicts" ]]; then
+        printf '%s\n' "$conflicts"
+        return 0
+    fi
+    return 1
 }
 
 # --- 依赖检测 ---
@@ -126,13 +294,13 @@ EOF
 
 # --- 配置保守中转机内核参数（不开启 flowtable 以保障 forward 链计费） ---
 configure_sysctl() {
-    if grep -qE '^\s*net\.ipv4\.ip_forward\s*=\s*0' /etc/sysctl.conf 2>/dev/null; then
-        sed -i 's/^\s*net\.ipv4\.ip_forward\s*=\s*0/net.ipv4.ip_forward=1/' /etc/sysctl.conf
+    if grep -qE '^\s*net\.ipv4\.ip_forward\s*=\s*0' "$SYSCTL_CONF" 2>/dev/null; then
+        sed -i 's/^\s*net\.ipv4\.ip_forward\s*=\s*0/net.ipv4.ip_forward=1/' "$SYSCTL_CONF"
         touch "${NFT_DIR}/.state-sysctl-ipv4"
-        log_warn "已修正 /etc/sysctl.conf 中的 ip_forward=0"
+        log_warn "已修正 ${SYSCTL_CONF} 中的 ip_forward=0"
     fi
-    if grep -qE '^\s*net\.ipv6\.conf\.all\.forwarding\s*=\s*0' /etc/sysctl.conf 2>/dev/null; then
-        sed -i 's/^\s*net\.ipv6\.conf\.all\.forwarding\s*=\s*0/net.ipv6.conf.all.forwarding=1/' /etc/sysctl.conf
+    if grep -qE '^\s*net\.ipv6\.conf\.all\.forwarding\s*=\s*0' "$SYSCTL_CONF" 2>/dev/null; then
+        sed -i 's/^\s*net\.ipv6\.conf\.all\.forwarding\s*=\s*0/net.ipv6.conf.all.forwarding=1/' "$SYSCTL_CONF"
         touch "${NFT_DIR}/.state-sysctl-ipv6"
     fi
 
@@ -158,8 +326,11 @@ configure_sysctl() {
         bbr_lines=$'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr'
     fi
 
+    local sysctl_d_dir
+    sysctl_d_dir="$(dirname "$SYSCTL_D_FILE")"
+    mkdir -p "$sysctl_d_dir"
     local tmp_sys
-    tmp_sys="$(mktemp /etc/sysctl.d/.99-nft-forward.conf.XXXXXX)"
+    tmp_sys="$(mktemp "${sysctl_d_dir}/.99-nft-forward.conf.XXXXXX")"
     cat > "$tmp_sys" <<EOF
 # Managed by nftables-forward (conservative relay tuning; flowtable intentionally disabled)
 net.ipv4.ip_forward=1
@@ -184,7 +355,7 @@ EOF
     fi
 
     chmod 644 "$tmp_sys"
-    mv -f "$tmp_sys" /etc/sysctl.d/99-nft-forward.conf
+    mv -f "$tmp_sys" "$SYSCTL_D_FILE"
     sysctl --system >/dev/null 2>&1 || true
 }
 
@@ -253,14 +424,49 @@ _read_rules_snapshot_locked() {
 }
 
 _render_and_load_nft_locked() {
+    if ! command_exists jq; then
+        log_err "缺少 jq 工具，无法解析规则文件；已中止应用（原有效转发配置未受影响）"
+        return 1
+    fi
+
     local snap_dir
     snap_dir="$(make_temp_dir "rules-snap")"
     local rules_snap="${snap_dir}/rules.json"
     # 必须在持有 NFT_CONF.lock 的临界区内再锁并读取最新 RULES_FILE，杜绝读取与渲染之间被面板抢先更新导致旧快照覆盖
     with_file_lock "$RULES_FILE" _read_rules_snapshot_locked "$rules_snap" || return 1
 
+    if ! jq -e 'type == "array"' "$rules_snap" >/dev/null 2>&1; then
+        log_err "规则文件 JSON 损坏或非数组 (${RULES_FILE})，已中止应用（原有效转发配置未受影响）"
+        return 1
+    fi
+
+    local pre_tsv="${snap_dir}/prerouting.tsv"
+    local fwd_tsv="${snap_dir}/forward.tsv"
+    if ! jq -r '.[] | [
+        (.local_port // "" | tostring),
+        (.remote_addr // "" | tostring),
+        (.remote_port // "" | tostring),
+        (.id // "" | tostring),
+        (.note // "" | tostring | gsub("[\r\n\u001f]"; " ")),
+        (if .enabled == false then "false" else "true" end),
+        (.last_resolved_ip // "" | tostring)
+    ] | join("\u001f")' "$rules_snap" > "$pre_tsv"; then
+        log_err "解析 prerouting 规则失败，已中止应用（原有效转发配置未受影响）"
+        return 1
+    fi
+    if ! jq -r '.[] | [
+        (.local_port // "" | tostring),
+        (.remote_addr // "" | tostring),
+        (if .enabled == false then "false" else "true" end),
+        (.disabled_reason // "" | tostring),
+        (.last_resolved_ip // "" | tostring)
+    ] | join("\u001f")' "$rules_snap" > "$fwd_tsv"; then
+        log_err "解析 forward 规则失败，已中止应用（原有效转发配置未受影响）"
+        return 1
+    fi
+
     local tmp_nft
-    tmp_nft="$(mktemp "${NFT_CONF_DIR}/.nft-forward.nft.XXXXXX")"
+    tmp_nft="$(mktemp "${NFT_CONF_DIR}/.nft-forward.nft.XXXXXX")" || return 1
 
     {
         cat <<'HEADER'
@@ -302,40 +508,32 @@ HEADER
                 fi
             fi
 
+            local norm_lp="$((10#$lport))"
+            local norm_rp="$((10#$rport))"
             local mark
-            mark="$(printf '0x%08x' $((0x10000 + 10#$lport)))"
+            mark="$(printf '0x%08x' $((0x10000 + norm_lp)))"
 
             # 纯 Bash 参数展开清洗注释（零子进程 fork）
             local safe_id="${rid//[^a-zA-Z0-9._-]/}"
             local safe_note="${rnote//[^a-zA-Z0-9._-]/}"
             safe_note="${safe_note:0:60}"
-            local nft_comment="fwd_${lport}"
-            [[ -n "$safe_note" ]] && nft_comment="fwd_${lport}:${safe_note}"
+            local nft_comment="fwd_${norm_lp}"
+            [[ -n "$safe_note" ]] && nft_comment="fwd_${norm_lp}:${safe_note}"
 
             if is_ipv6 "$target_ip"; then
                 printf '        # Rule %s\n' "$safe_id"
                 printf '        meta nfproto ipv6 tcp dport %s ct mark set %s dnat ip6 to [%s]:%s comment "%s"\n' \
-                    "$lport" "$mark" "$target_ip" "$rport" "$nft_comment"
+                    "$norm_lp" "$mark" "$target_ip" "$norm_rp" "$nft_comment"
                 printf '        meta nfproto ipv6 udp dport %s ct mark set %s dnat ip6 to [%s]:%s comment "%s"\n' \
-                    "$lport" "$mark" "$target_ip" "$rport" "$nft_comment"
+                    "$norm_lp" "$mark" "$target_ip" "$norm_rp" "$nft_comment"
             else
                 printf '        # Rule %s\n' "$safe_id"
                 printf '        meta nfproto ipv4 tcp dport %s ct mark set %s dnat ip to %s:%s comment "%s"\n' \
-                    "$lport" "$mark" "$target_ip" "$rport" "$nft_comment"
+                    "$norm_lp" "$mark" "$target_ip" "$norm_rp" "$nft_comment"
                 printf '        meta nfproto ipv4 udp dport %s ct mark set %s dnat ip to %s:%s comment "%s"\n' \
-                    "$lport" "$mark" "$target_ip" "$rport" "$nft_comment"
+                    "$norm_lp" "$mark" "$target_ip" "$norm_rp" "$nft_comment"
             fi
-        done < <(
-            jq -r '.[] | [
-                (.local_port // "" | tostring),
-                (.remote_addr // "" | tostring),
-                (.remote_port // "" | tostring),
-                (.id // "" | tostring),
-                (.note // "" | tostring | gsub("[\r\n\u001f]"; " ")),
-                (if .enabled == false then "false" else "true" end),
-                (.last_resolved_ip // "" | tostring)
-            ] | join("\u001f")' "$rules_snap"
-        )
+        done < "$pre_tsv"
 
         cat <<'MID'
     }
@@ -350,13 +548,14 @@ MID
         while IFS=$'\x1f' read -r lport raddr enabled disabled_reason resolved_ip; do
             [[ -z "$lport" ]] && continue
             validate_port "$lport" || continue
+            local norm_lp="$((10#$lport))"
             local mark
-            mark="$(printf '0x%08x' $((0x10000 + 10#$lport)))"
+            mark="$(printf '0x%08x' $((0x10000 + norm_lp)))"
             if [[ "$enabled" == "false" ]]; then
                 if [[ "$disabled_reason" == "manual" ]]; then
-                    printf '        ct mark %s drop comment "paused_%s"\n' "$mark" "$lport"
+                    printf '        ct mark %s drop comment "paused_%s"\n' "$mark" "$norm_lp"
                 else
-                    printf '        ct mark %s drop comment "blocked_%s"\n' "$mark" "$lport"
+                    printf '        ct mark %s drop comment "blocked_%s"\n' "$mark" "$norm_lp"
                 fi
                 continue
             fi
@@ -369,17 +568,9 @@ MID
                     continue
                 fi
             fi
-            printf '        ct mark %s ct direction original counter comment "fwd_%s:up"\n' "$mark" "$lport"
-            printf '        ct mark %s ct direction reply counter comment "fwd_%s:down"\n' "$mark" "$lport"
-        done < <(
-            jq -r '.[] | [
-                (.local_port // "" | tostring),
-                (.remote_addr // "" | tostring),
-                (if .enabled == false then "false" else "true" end),
-                (.disabled_reason // "" | tostring),
-                (.last_resolved_ip // "" | tostring)
-            ] | join("\u001f")' "$rules_snap"
-        )
+            printf '        ct mark %s ct direction original counter comment "fwd_%s:up"\n' "$mark" "$norm_lp"
+            printf '        ct mark %s ct direction reply counter comment "fwd_%s:down"\n' "$mark" "$norm_lp"
+        done < "$fwd_tsv"
 
         cat <<'FOOTER'
     }
@@ -392,7 +583,7 @@ MID
 FOOTER
     } > "$tmp_nft"
 
-    chmod 644 "$tmp_nft"
+    chmod 644 "$tmp_nft" || { rm -f -- "$tmp_nft"; return 1; }
 
     # 语法预检（保留错误输出便于排障）
     if ! nft -c -f "$tmp_nft"; then
@@ -401,7 +592,7 @@ FOOTER
         return 1
     fi
 
-    mv -f "$tmp_nft" "$NFT_CONF"
+    mv -f "$tmp_nft" "$NFT_CONF" || { rm -f -- "$tmp_nft"; return 1; }
 
     # 单次 netlink 原子事务加载（严禁再执行 systemctl restart nftables 触发 flush ruleset）
     if nft -f "$NFT_CONF"; then
@@ -414,17 +605,36 @@ FOOTER
 }
 
 generate_and_apply_nft() {
-    mkdir -p "$NFT_DIR" "$NFT_CONF_DIR"
+    mkdir -p "$NFT_DIR" "$NFT_CONF_DIR" || return 1
     with_file_lock "$NFT_CONF" _render_and_load_nft_locked
 }
 
-# --- 安装 nftables ---
+# --- 安装或修复 nftables（验证成功后再解除卸载保护） ---
 install_nftables() {
-    log_info "开始部署 nftables 转发环境..."
-    check_dependencies
-    init_env
-    generate_and_apply_nft
-    log_ok "安装完成！nftables 端口转发环境已就绪（配置位于 ${NFT_CONF}）。"
+    log_info "开始部署/修复 nftables 转发环境..."
+    check_dependencies || {
+        log_err "依赖安装失败，保持原有安装/卸载状态"
+        return 1
+    }
+    init_env || {
+        log_err "初始化环境失败，保持原有安装/卸载状态"
+        return 1
+    }
+    if ! generate_and_apply_nft; then
+        log_err "nftables 规则应用失败，保持原有安装/卸载状态，请检查上述错误。"
+        return 1
+    fi
+    if ! is_nft_running; then
+        log_err "nftables 内核表 inet nft_forward 未成功加载，保持原有安装/卸载状态。"
+        return 1
+    fi
+    rm -f -- "$NFT_UNINSTALLED_FLAG" || return 1
+    local conflicts=""
+    if conflicts="$(check_cross_engine_port_conflicts)"; then
+        log_warn "检测到与 Realm 存在重复监听端口: $(printf '%s' "$conflicts" | tr '\n' ' ')，请尽快调整以免冲突！"
+    fi
+    log_ok "安装/修复完成！nftables 端口转发环境已就绪（配置位于 ${NFT_CONF}）。"
+    return 0
 }
 
 # --- 卸载转发配置（安全检测 Docker/WireGuard，绝不误伤其他表） ---
@@ -462,40 +672,79 @@ _remove_ipt_forward_accept() {
     rm -f -- "$state_file"
 }
 
-uninstall_nftables() {
-    local confirm=""
-    read -r -p "确定卸载 nftables 转发配置? [y/N]: " confirm
-    [[ "$confirm" != "y" && "$confirm" != "Y" ]] && return 0
-
+_uninstall_nft_core_locked() {
     # 1. 仅删除本项目表，绝不执行 systemctl stop nftables（避免 flush ruleset 清空其他表）
-    nft delete table inet nft_forward 2>/dev/null || true
+    if is_nft_running; then
+        if ! nft delete table inet nft_forward || is_nft_running; then
+            log_err "删除内核表 inet nft_forward 失败，已中止卸载（未写入卸载标记）"
+            return 1
+        fi
+    fi
 
     # 2. 删除本项目独立配置文件，不覆写宿主机 /etc/nftables.conf
     if [[ -f "$NFT_CONF" ]]; then
-        rm -f -- "$NFT_CONF"
+        rm -f -- "$NFT_CONF" || {
+            log_err "移除独立规则文件失败: ${NFT_CONF}"
+            return 1
+        }
         log_ok "已移除独立规则文件: ${NFT_CONF}（宿主机 ${SYSTEM_NFT_CONF} 原有规则保持完好）"
     fi
 
-    # 3. 清理独立 sysctl 配置文件
-    rm -f -- /etc/sysctl.d/99-nft-forward.conf
+    # 3. 写入卸载标记（在释放 NFT_CONF 锁之前落盘，防止并发等待的面板回写）
+    mkdir -p "$NFT_DIR" || return 1
+    chmod 700 "$NFT_DIR" || return 1
+    printf 'uninstalled\n' > "$NFT_UNINSTALLED_FLAG" || return 1
+    chmod 600 "$NFT_UNINSTALLED_FLAG" || return 1
+    return 0
+}
 
-    # 4. 还原 /etc/sysctl.conf 前检查 Docker / WireGuard 是否正在使用转发
+_delete_nft_data_locked() {
+    # 保留 .lock 旁路锁文件，避免破坏跨进程 flock inode
+    rm -f -- \
+        "$RULES_FILE" \
+        "${NFT_DIR}/counter_snap.json" \
+        "${NFT_DIR}/traffic_hourly.json" \
+        "${NFT_DIR}/nftables.conf.orig"
+}
+
+uninstall_nftables() {
+    if ! is_nft_installed && ! is_nft_running && [[ ! -f "$NFT_CONF" && ! -f "$SYSCTL_D_FILE" ]]; then
+        log_warn "nftables 转发未安装，无需卸载"
+        return 0
+    fi
+
+    local confirm=""
+    read -r -p "确定卸载 nftables 转发引擎?（不影响 Realm/代理服务/面板） [y/N]: " confirm || true
+    [[ "$confirm" != "y" && "$confirm" != "Y" ]] && {
+        log_info "已取消卸载 nftables 转发"
+        return 0
+    }
+
+    mkdir -p "$NFT_CONF_DIR" "$NFT_DIR" || return 1
+    with_file_lock "$NFT_CONF" _uninstall_nft_core_locked || return 1
+
+    # 3. 清理独立 sysctl 配置文件
+    rm -f -- "$SYSCTL_D_FILE"
+
+    # 4. 还原 sysctl.conf 前检查 Docker / WireGuard 是否正在使用转发
     if [[ -f "${NFT_DIR}/.state-sysctl-ipv4" || -f "${NFT_DIR}/.state-sysctl-ipv6" ]]; then
         if _has_other_forwarding_services; then
             log_warn "检测到 Docker 或 WireGuard 正在运行，跳过还原 ip_forward=0 以免中断其他服务"
         else
-            if [[ -f "${NFT_DIR}/.state-sysctl-ipv4" ]] && [[ -f /etc/sysctl.conf ]]; then
-                sed -i 's/^\s*net\.ipv4\.ip_forward\s*=\s*1/net.ipv4.ip_forward=0/' /etc/sysctl.conf
-                log_info "已还原 /etc/sysctl.conf 中的 ip_forward=0"
+            if [[ -f "${NFT_DIR}/.state-sysctl-ipv4" ]] && [[ -f "$SYSCTL_CONF" ]]; then
+                sed -i 's/^\s*net\.ipv4\.ip_forward\s*=\s*1/net.ipv4.ip_forward=0/' "$SYSCTL_CONF"
+                log_info "已还原 ${SYSCTL_CONF} 中的 ip_forward=0"
             fi
-            if [[ -f "${NFT_DIR}/.state-sysctl-ipv6" ]] && [[ -f /etc/sysctl.conf ]]; then
-                sed -i 's/^\s*net\.ipv6\.conf\.all\.forwarding\s*=\s*1/net.ipv6.conf.all.forwarding=0/' /etc/sysctl.conf
-                log_info "已还原 /etc/sysctl.conf 中的 ipv6.forwarding=0"
+            if [[ -f "${NFT_DIR}/.state-sysctl-ipv6" ]] && [[ -f "$SYSCTL_CONF" ]]; then
+                sed -i 's/^\s*net\.ipv6\.conf\.all\.forwarding\s*=\s*1/net.ipv6.conf.all.forwarding=0/' "$SYSCTL_CONF"
+                log_info "已还原 ${SYSCTL_CONF} 中的 ipv6.forwarding=0"
             fi
         fi
         rm -f -- "${NFT_DIR}/.state-sysctl-ipv4" "${NFT_DIR}/.state-sysctl-ipv6"
     fi
-    sysctl --system >/dev/null 2>&1 || true
+    if command_exists sysctl; then
+        sysctl --system >/dev/null 2>&1 || true
+    fi
 
     # 5. 移除本项目添加的 iptables / ip6tables 放行规则
     _remove_ipt_forward_accept iptables "${NFT_DIR}/.state-iptables-dnat"
@@ -503,36 +752,126 @@ uninstall_nftables() {
 
     # 6. 若本项目启用过 nftables.service，仅 disable（绝不 stop 触发 flush ruleset）
     if [[ -f "${NFT_DIR}/.state-systemd-enabled" ]]; then
-        systemctl disable nftables >/dev/null 2>&1 || true
+        if command_exists systemctl; then
+            systemctl disable nftables >/dev/null 2>&1 || true
+        fi
         rm -f -- "${NFT_DIR}/.state-systemd-enabled"
         log_ok "已取消 nftables 开机自启（未执行 flush ruleset）"
     fi
     rm -f -- "${NFT_DIR}/.state-nft-include"
 
-    # 7. 是否删除规则数据目录
+    # 7. 默认保留 nftables 规则数据；仅在二次确认输入 DELETE 后精确删除专属文件（严禁 rm -rf 共享目录）
     local del_conf=""
-    read -r -p "删除转发规则配置目录 (${NFT_DIR})? [y/N]: " del_conf
+    read -r -p "是否删除 nftables 规则及流量数据?（默认保留，不影响 Realm） [y/N]: " del_conf || true
     if [[ "$del_conf" == "y" || "$del_conf" == "Y" ]]; then
-        rm -rf -- "$NFT_DIR"
-        [[ -d "/root/nft-forward" ]] && rmdir /root/nft-forward 2>/dev/null || true
+        local del_confirm2=""
+        read -r -p "二次确认：删除后不可恢复，请输入 DELETE 确认删除 nftables 数据: " del_confirm2 || true
+        if [[ "$del_confirm2" == "DELETE" ]]; then
+            with_file_lock "$RULES_FILE" _delete_nft_data_locked || return 1
+            log_ok "已删除 nftables 专属规则与流量数据（共享目录 ${NFT_DIR} 及 Realm 数据已保留）"
+        else
+            log_info "二次确认未匹配 DELETE，已保留 nftables 规则与流量数据"
+        fi
+    else
+        log_info "已保留 nftables 规则数据 (${RULES_FILE})，可随时重新安装恢复"
     fi
 
-    log_ok "已安全卸载 nftables 转发配置"
+    log_ok "已安全卸载 nftables 转发引擎（未影响 Realm、Docker、WireGuard、代理服务及 Web 面板）"
+}
 
-    # 8. 可选卸载 Realm
-    if [[ -f /usr/local/bin/realm ]] || systemctl is-enabled realm >/dev/null 2>&1; then
-        local del_realm=""
-        read -r -p "是否同时卸载 Realm 转发服务? [y/N]: " del_realm
-        if [[ "$del_realm" == "y" || "$del_realm" == "Y" ]]; then
-            systemctl stop realm 2>/dev/null || true
-            systemctl disable realm 2>/dev/null || true
-            rm -f -- /etc/systemd/system/realm.service
-            systemctl daemon-reload
-            rm -f -- /usr/local/bin/realm
-            rm -rf -- /etc/realm
-            log_ok "Realm 已卸载"
+# 判断 REALM_CONF 是否为本项目托管（可安全覆盖/删除）；手工维护的 TOML 必须保护
+_is_realm_conf_managed() {
+    local conf="${1:-$REALM_CONF}"
+    if [[ ! -f "$conf" ]]; then
+        return 0
+    fi
+    local first_line=""
+    IFS= read -r first_line < "$conf" || true
+    if [[ "$first_line" =~ ^#\ Realm\ Configuration\ generated\ by\ (nft-panel|nft-forward) ]]; then
+        return 0
+    fi
+    if grep -qE '^\s*\[\[endpoints\]\]' "$conf" 2>/dev/null; then
+        return 1
+    fi
+    # 仅含默认空 [network]/no_tcp/use_udp/注释/空行时视为可接管初始配置
+    if grep -qvE '^\s*(#.*|\[network\]|no_tcp\s*=\s*(true|false)|use_udp\s*=\s*(true|false))?\s*$' "$conf" 2>/dev/null; then
+        return 1
+    fi
+    return 0
+}
+
+_uninstall_realm_core_locked() {
+    if is_realm_running; then
+        if ! systemctl stop realm || is_realm_running; then
+            log_err "停止 Realm 服务失败，已中止卸载（未写入卸载标记）"
+            return 1
         fi
     fi
+    if command_exists systemctl; then
+        systemctl disable realm >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$REALM_SERVICE" || return 1
+    if command_exists systemctl; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+
+    rm -f -- "$REALM_BIN" || return 1
+    if [[ -f "$REALM_CONF" ]]; then
+        if _is_realm_conf_managed "$REALM_CONF"; then
+            rm -f -- "$REALM_CONF" || return 1
+        else
+            log_warn "检测到手工维护的 Realm 配置 (${REALM_CONF})，已保留未删除"
+        fi
+    fi
+
+    # 写入卸载标记（在释放 REALM_CONF 锁之前落盘，防止并发等待的面板回写）
+    mkdir -p "$NFT_DIR" || return 1
+    chmod 700 "$NFT_DIR" || return 1
+    printf 'uninstalled\n' > "$REALM_UNINSTALLED_FLAG" || return 1
+    chmod 600 "$REALM_UNINSTALLED_FLAG" || return 1
+    return 0
+}
+
+_delete_realm_data_locked() {
+    # 保留 .lock 旁路锁文件，避免破坏跨进程 flock inode
+    rm -f -- \
+        "$REALM_RULES_FILE" \
+        "${NFT_DIR}/realm-rules.json"
+}
+
+uninstall_realm() {
+    if ! is_realm_installed && ! is_realm_running && [[ ! -f "$REALM_BIN" && ! -f "$REALM_SERVICE" ]]; then
+        log_warn "Realm 转发服务未安装，无需卸载"
+        return 0
+    fi
+
+    local confirm=""
+    read -r -p "确定卸载 Realm 转发服务?（不影响 nftables/代理服务/面板） [y/N]: " confirm || true
+    [[ "$confirm" != "y" && "$confirm" != "Y" ]] && {
+        log_info "已取消卸载 Realm 转发服务"
+        return 0
+    }
+
+    mkdir -p "$REALM_CONF_DIR" "$NFT_DIR" || return 1
+    with_file_lock "$REALM_CONF" _uninstall_realm_core_locked || return 1
+
+    # 默认保留 Realm 规则数据；仅在二次确认输入 DELETE 后精确删除专属文件（严禁 rm -rf 共享目录）
+    local del_conf=""
+    read -r -p "是否删除 Realm 规则数据 (${REALM_RULES_FILE})?（默认保留，不影响 nftables） [y/N]: " del_conf || true
+    if [[ "$del_conf" == "y" || "$del_conf" == "Y" ]]; then
+        local del_confirm2=""
+        read -r -p "二次确认：删除后不可恢复，请输入 DELETE 确认删除 Realm 数据: " del_confirm2 || true
+        if [[ "$del_confirm2" == "DELETE" ]]; then
+            with_file_lock "$REALM_RULES_FILE" _delete_realm_data_locked || return 1
+            log_ok "已删除 Realm 专属规则数据（共享目录 ${NFT_DIR} 及 nftables 数据已保留）"
+        else
+            log_info "二次确认未匹配 DELETE，已保留 Realm 规则数据"
+        fi
+    else
+        log_info "已保留 Realm 规则数据 (${REALM_RULES_FILE})，可随时重新安装恢复"
+    fi
+
+    log_ok "已安全卸载 Realm 转发服务（未影响 nftables、Docker、WireGuard、代理服务及 Web 面板）"
 }
 
 # --- 代理子脚本安全执行（本地优先，远程下载走隔离 mktemp + 语法校验） ---
@@ -590,49 +929,120 @@ run_proxy_script() {
     done
 }
 
-# --- 查看当前转发配置 ---
-view_rules() {
-    if [[ ! -f "$RULES_FILE" ]]; then
-        log_warn "规则文件不存在 (${RULES_FILE})，当前无转发规则"
-        return 0
-    fi
-    local count
-    count="$(jq 'length' "$RULES_FILE" 2>/dev/null || echo 0)"
-    if [[ "$count" -eq 0 ]]; then
-        log_warn "当前无转发规则"
-    else
-        echo ""
-        echo "================================================================================"
-        printf "  ${CYAN}%-4s %-10s %-24s %-8s %-8s %-12s %-14s${PLAIN}\n" "序号" "本机端口" "目标地址" "目标端口" "状态" "分组" "备注"
-        echo "--------------------------------------------------------------------------------"
-        local idx=0
-        while IFS=$'\x1f' read -r lp ra rp en dr rg rn; do
-            idx=$((idx + 1))
-            local st="运行中"
-            if [[ "$en" == "false" ]]; then
-                case "$dr" in
-                    manual) st="已暂停" ;;
-                    quota)  st="已超额" ;;
-                    *)      st="已禁用" ;;
-                esac
-            fi
-            printf "  ${GREEN}%-4s${PLAIN} %-10s %-24s %-8s %-8s %-12s %-14s\n" "$idx" "$lp" "$ra" "$rp" "$st" "${rg:--}" "${rn:--}"
-        done < <(
-            jq -r '.[] | [
-                (.local_port // "" | tostring),
-                (.remote_addr // "" | tostring),
-                (.remote_port // "" | tostring),
-                (if .enabled == false then "false" else "true" end),
-                (.disabled_reason // "" | tostring),
-                (if (.group // "" | tostring) == "" then "-" else (.group | tostring | gsub("[\r\n\u001f]"; " ")) end),
-                (if (.note // "" | tostring) == "" then "-" else (.note | tostring | gsub("[\r\n\u001f]"; " ")) end)
-            ] | join("\u001f")' "$RULES_FILE"
-        )
-        echo "================================================================================"
-    fi
+# --- 查看 nftables / Realm / 全部转发配置 ---
+view_nft_rules() {
     echo ""
-    printf '%b当前 inet nft_forward 规则表:%b\n' "$CYAN" "$PLAIN"
-    nft list table inet nft_forward 2>/dev/null || log_warn "inet nft_forward 表尚未加载"
+    echo "============================================================================"
+    printf '  %b[nftables 转发]%b  状态: %b\n' "$CYAN" "$PLAIN" "$(get_nft_status)"
+    echo "----------------------------------------------------------------------------"
+    if [[ ! -f "$RULES_FILE" ]]; then
+        log_warn "nftables 规则文件不存在 (${RULES_FILE})"
+    elif ! command_exists jq; then
+        log_err "缺少 jq 工具，无法解析 nftables 规则文件 (${RULES_FILE})"
+    elif ! jq -e 'type == "array"' "$RULES_FILE" >/dev/null 2>&1; then
+        log_err "nftables 规则文件 JSON 损坏或非数组 (${RULES_FILE})"
+    else
+        local count
+        count="$(jq 'length' "$RULES_FILE" 2>/dev/null || echo 0)"
+        if [[ "$count" -eq 0 ]]; then
+            log_warn "当前无 nftables 转发规则"
+        else
+            printf "  ${CYAN}%-4s %-8s %-22s %-8s %-8s %-10s %-12s${PLAIN}\n" "序号" "本机端口" "目标地址" "目标端口" "规则状态" "分组" "备注"
+            echo "----------------------------------------------------------------------------"
+            local idx=0
+            while IFS=$'\x1f' read -r lp ra rp en dr rg rn; do
+                idx=$((idx + 1))
+                local st="已启用"
+                if [[ "$en" == "false" ]]; then
+                    case "$dr" in
+                        manual) st="手动暂停" ;;
+                        quota)  st="超额禁用" ;;
+                        *)      st="已禁用" ;;
+                    esac
+                fi
+                printf "  ${GREEN}%-4s${PLAIN} %-8s %-22s %-8s %-8s %-10s %-12s\n" "$idx" "$lp" "$ra" "$rp" "$st" "${rg:--}" "${rn:--}"
+            done < <(
+                jq -r '.[] | [
+                    (.local_port // "" | tostring),
+                    (.remote_addr // "" | tostring),
+                    (.remote_port // "" | tostring),
+                    (if .enabled == false then "false" else "true" end),
+                    (.disabled_reason // "" | tostring),
+                    (if (.group // "" | tostring) == "" then "-" else (.group | tostring | gsub("[\r\n\u001f]"; " ")) end),
+                    (if (.note // "" | tostring) == "" then "-" else (.note | tostring | gsub("[\r\n\u001f]"; " ")) end)
+                ] | join("\u001f")' "$RULES_FILE"
+            )
+        fi
+    fi
+    echo "----------------------------------------------------------------------------"
+    printf '  %b内核表 inet nft_forward:%b\n' "$CYAN" "$PLAIN"
+    if command_exists nft; then
+        nft list table inet nft_forward 2>/dev/null || log_warn "inet nft_forward 表当前未加载"
+    else
+        log_warn "系统未安装 nft 命令"
+    fi
+    echo "============================================================================"
+}
+
+view_realm_rules() {
+    echo ""
+    echo "============================================================================"
+    printf '  %b[Realm 转发]%b  状态: %b\n' "$CYAN" "$PLAIN" "$(get_realm_status)"
+    echo "----------------------------------------------------------------------------"
+    if [[ ! -f "$REALM_RULES_FILE" ]]; then
+        log_warn "Realm 规则文件不存在 (${REALM_RULES_FILE})"
+    elif ! command_exists jq; then
+        log_err "缺少 jq 工具，无法解析 Realm 规则文件 (${REALM_RULES_FILE})"
+    elif ! jq -e 'type == "array"' "$REALM_RULES_FILE" >/dev/null 2>&1; then
+        log_err "Realm 规则文件 JSON 损坏或非数组 (${REALM_RULES_FILE})"
+    else
+        local count
+        count="$(jq 'length' "$REALM_RULES_FILE" 2>/dev/null || echo 0)"
+        if [[ "$count" -eq 0 ]]; then
+            log_warn "当前无 Realm 转发规则"
+        else
+            printf "  ${CYAN}%-4s %-8s %-8s %-22s %-8s %-8s %-12s${PLAIN}\n" "序号" "监听端口" "协议" "目标地址" "目标端口" "规则状态" "备注"
+            echo "----------------------------------------------------------------------------"
+            local idx=0
+            while IFS=$'\x1f' read -r lp net ra rp en rn; do
+                idx=$((idx + 1))
+                local st="已启用"
+                [[ "$en" == "false" ]] && st="已禁用"
+                printf "  ${GREEN}%-4s${PLAIN} %-8s %-8s %-22s %-8s %-8s %-12s\n" "$idx" "$lp" "${net:-tcp+udp}" "$ra" "$rp" "$st" "${rn:--}"
+            done < <(
+                jq -r '.[] | [
+                    (.listen_port // "" | tostring),
+                    (.network // "tcp+udp" | tostring),
+                    (.remote_addr // "" | tostring),
+                    (.remote_port // "" | tostring),
+                    (if .enabled == false then "false" else "true" end),
+                    (if (.note // "" | tostring) == "" then "-" else (.note | tostring | gsub("[\r\n\u001f]"; " ")) end)
+                ] | join("\u001f")' "$REALM_RULES_FILE"
+            )
+        fi
+    fi
+    echo "----------------------------------------------------------------------------"
+    if [[ -f "$REALM_CONF" ]]; then
+        printf '  %bRealm 配置文件:%b %s\n' "$CYAN" "$PLAIN" "$REALM_CONF"
+    else
+        log_warn "Realm 配置文件不存在 (${REALM_CONF})"
+    fi
+    echo "============================================================================"
+}
+
+view_all_rules() {
+    view_nft_rules
+    view_realm_rules
+    local conflicts=""
+    if conflicts="$(check_cross_engine_port_conflicts)"; then
+        echo ""
+        log_warn "检测到 nftables 与 Realm 存在重复监听端口: $(printf '%s' "$conflicts" | tr '\n' ' ')"
+        log_warn "请调整其中一侧端口，避免服务绑定冲突或流量异常。"
+    fi
+}
+
+view_rules() {
+    view_all_rules
 }
 
 # --- 查看已部署节点（Xray Reality / Shadowsocks / Caddy HTTPS） ---
@@ -731,24 +1141,97 @@ view_nodes() {
     printf '%b================================================%b\n' "$CYAN" "$PLAIN"
 }
 
-# --- 服务控制（原子操作 inet nft_forward 表，绝不 flush 宿主机其他表） ---
-start_service() {
-    generate_and_apply_nft && log_ok "nftables 转发规则已启动" || log_err "启动失败"
-}
-
-stop_service() {
-    if nft delete table inet nft_forward 2>/dev/null; then
-        log_ok "已停止转发（仅移除 inet nft_forward 表，未影响其他防火墙规则）"
-    else
-        log_warn "inet nft_forward 表当前未加载"
+# --- nftables 服务控制（仅管理独立 inet nft_forward 表，绝不 flush 宿主机其他表） ---
+start_nft_service() {
+    if ! is_nft_installed; then
+        log_warn "nftables 转发未安装，请先在子菜单选择「1. 安装或修复」"
+        return 1
     fi
+    generate_and_apply_nft && log_ok "nftables 转发规则已启动" || { log_err "启动失败"; return 1; }
 }
 
-restart_service() {
+_stop_nft_table_locked() {
+    if ! is_nft_running; then
+        log_warn "inet nft_forward 表当前未加载"
+        return 0
+    fi
+    if ! nft delete table inet nft_forward || is_nft_running; then
+        log_err "删除内核表 inet nft_forward 失败"
+        return 1
+    fi
+    log_ok "已临时停止转发（仅移除 inet nft_forward 表，规则配置已保留，未影响其他防火墙规则）"
+    return 0
+}
+
+stop_nft_service() {
+    if ! is_nft_installed && ! is_nft_running; then
+        log_warn "nftables 转发未安装，无需停止"
+        return 1
+    fi
+    if ! command_exists nft; then
+        log_err "系统未安装 nft 命令，无法停止转发"
+        return 1
+    fi
+    mkdir -p "$NFT_CONF_DIR" || return 1
+    with_file_lock "$NFT_CONF" _stop_nft_table_locked
+}
+
+reload_nft_service() {
+    if ! is_nft_installed; then
+        log_warn "nftables 转发未安装，请先在子菜单选择「1. 安装或修复」"
+        return 1
+    fi
     if generate_and_apply_nft; then
         log_ok "nftables 转发规则已原子重载（零断流、未清除宿主机其他表）"
     else
         log_err "nftables 规则重载失败"
+        return 1
+    fi
+}
+
+start_service() { start_nft_service; }
+stop_service() { stop_nft_service; }
+restart_service() { reload_nft_service; }
+
+# --- Realm 服务控制（systemd 服务不支持 reload，修改配置须使用 restart） ---
+start_realm_service() {
+    if ! is_realm_installed; then
+        log_warn "Realm 转发服务未安装，请先在子菜单选择「1. 安装或修复」"
+        return 1
+    fi
+    sync_realm_config_from_rules || return 1
+    if systemctl start realm && is_realm_running; then
+        log_ok "Realm 服务已启动"
+    else
+        log_err "Realm 服务启动失败，请检查: journalctl -u realm -n 20 --no-pager"
+        return 1
+    fi
+}
+
+stop_realm_service() {
+    if ! is_realm_installed && ! is_realm_running; then
+        log_warn "Realm 转发服务未安装，无需停止"
+        return 1
+    fi
+    if ! systemctl stop realm || is_realm_running; then
+        log_err "Realm 服务停止失败"
+        return 1
+    fi
+    log_ok "Realm 服务已停止（配置与规则数据已保留）"
+}
+
+restart_realm_service() {
+    if ! is_realm_installed; then
+        log_warn "Realm 转发服务未安装，请先在子菜单选择「1. 安装或修复」"
+        return 1
+    fi
+    sync_realm_config_from_rules || return 1
+    log_info "Realm systemd 服务不支持 reload，正在执行 restart 重启生效..."
+    if systemctl restart realm && is_realm_running; then
+        log_ok "Realm 服务已重启"
+    else
+        log_err "Realm 服务重启失败，请检查: journalctl -u realm -n 20 --no-pager"
+        return 1
     fi
 }
 
@@ -816,13 +1299,16 @@ download_panel_release() {
     local sha_path="${tmpdir}/SHA256SUMS"
 
     log_info "下载面板 ${target_ver}: ${base_url}/${p_file}"
-    fetch_url "${base_url}/${p_file}" "$archive_path" 300
+    fetch_url "${base_url}/${p_file}" "$archive_path" 300 || {
+        log_err "下载面板失败: ${base_url}/${p_file}"
+        return 1
+    }
 
     # 校验 SHA256SUMS（官方 Release 附带时强制校验）
     if [[ -n "${PANEL_SHA256:-}" ]]; then
-        verify_sha256 "$archive_path" "$PANEL_SHA256"
+        verify_sha256 "$archive_path" "$PANEL_SHA256" || return 1
     elif fetch_url "${base_url}/SHA256SUMS" "$sha_path" 30 2>/dev/null; then
-        verify_sha256 "$archive_path" "$sha_path"
+        verify_sha256 "$archive_path" "$sha_path" || return 1
     else
         log_warn "Release ${target_ver} 未提供 SHA256SUMS 文件，正在执行 tar/ELF 完整性检查..."
     fi
@@ -1054,76 +1540,222 @@ Update_Shell() {
     fi
 }
 
-_init_realm_config_locked() {
-    if [[ ! -f /etc/realm/config.toml ]]; then
-        local tmp_realm
-        tmp_realm="$(mktemp /etc/realm/.config.toml.XXXXXX)"
-        cat > "$tmp_realm" <<'EOF'
+_read_realm_rules_snapshot_locked() {
+    local dst="$1"
+    cp "$REALM_RULES_FILE" "$dst"
+}
+
+_sync_realm_config_inner_locked() {
+    if [[ -f "$REALM_CONF" ]] && ! _is_realm_conf_managed "$REALM_CONF"; then
+        log_warn "检测到手工维护的 Realm 配置 (${REALM_CONF})，已保留未覆写"
+        return 0
+    fi
+
+    local tmp_realm
+    tmp_realm="$(mktemp "${REALM_CONF_DIR}/.config.toml.XXXXXX")" || return 1
+
+    if [[ -f "$REALM_RULES_FILE" ]]; then
+        if ! command_exists jq; then
+            rm -f -- "$tmp_realm"
+            log_err "缺少 jq 工具，无法从 ${REALM_RULES_FILE} 恢复 Realm 配置；已保留现有配置"
+            return 1
+        fi
+        local snap_dir
+        snap_dir="$(make_temp_dir "realm-rules-snap")" || { rm -f -- "$tmp_realm"; return 1; }
+        local rules_snap="${snap_dir}/realm_rules.json"
+        with_file_lock "$REALM_RULES_FILE" _read_realm_rules_snapshot_locked "$rules_snap" || {
+            rm -f -- "$tmp_realm"
+            return 1
+        }
+        if ! jq -e 'type == "array"' "$rules_snap" >/dev/null 2>&1; then
+            rm -f -- "$tmp_realm"
+            log_err "Realm 规则文件 JSON 损坏或非数组 (${REALM_RULES_FILE})，已中止生成配置"
+            return 1
+        fi
+        local realm_tsv="${snap_dir}/realm.tsv"
+        if ! jq -r '.[] | [
+            (.listen_port // "" | tostring),
+            (.network // "tcp+udp" | tostring),
+            (.remote_addr // "" | tostring),
+            (.remote_port // "" | tostring),
+            (if .enabled == false then "false" else "true" end)
+        ] | join("\u001f")' "$rules_snap" > "$realm_tsv"; then
+            rm -f -- "$tmp_realm"
+            log_err "解析 Realm 规则文件失败 (${REALM_RULES_FILE})，已中止生成配置"
+            return 1
+        fi
+
+        {
+            printf '# Realm Configuration generated by nft-forward.sh\n\n'
+            printf '[network]\nno_tcp = false\nuse_udp = true\n'
+            local lport net raddr rport enabled
+            while IFS=$'\x1f' read -r lport net raddr rport enabled; do
+                [[ -z "$lport" ]] && continue
+                [[ "$enabled" == "false" ]] && continue
+                if ! validate_port "$lport" || ! validate_port "$rport" || ! validate_address "$raddr"; then
+                    log_warn "跳过非法 Realm 规则: listen=${lport} remote=${raddr}:${rport}"
+                    continue
+                fi
+                local norm_lp="$((10#$lport))"
+                local norm_rp="$((10#$rport))"
+                local listen_host="0.0.0.0"
+                local remote_fmt="${raddr}:${norm_rp}"
+                if is_ipv6 "$raddr"; then
+                    local bare_v6="${raddr#[}"
+                    bare_v6="${bare_v6%]}"
+                    listen_host="[::]"
+                    remote_fmt="[${bare_v6}]:${norm_rp}"
+                fi
+                printf '\n[[endpoints]]\nlisten = "%s:%s"\nremote = "%s"\n' "$listen_host" "$norm_lp" "$remote_fmt"
+                case "$net" in
+                    tcp) printf '[endpoints.network]\nuse_udp = false\n' ;;
+                    udp) printf '[endpoints.network]\nno_tcp = true\n' ;;
+                esac
+            done < "$realm_tsv"
+        } > "$tmp_realm" || { rm -f -- "$tmp_realm"; return 1; }
+    else
+        cat > "$tmp_realm" <<'EOF' || { rm -f -- "$tmp_realm"; return 1; }
+# Realm Configuration generated by nft-forward.sh
+
 [network]
 no_tcp = false
 use_udp = true
 EOF
-        chmod 644 "$tmp_realm"
-        mv -f "$tmp_realm" /etc/realm/config.toml
     fi
+
+    chmod 644 "$tmp_realm" || { rm -f -- "$tmp_realm"; return 1; }
+    mv -f "$tmp_realm" "$REALM_CONF" || { rm -f -- "$tmp_realm"; return 1; }
+    return 0
 }
 
-# --- 安装 Realm 转发 ---
+sync_realm_config_from_rules() {
+    mkdir -p "$REALM_CONF_DIR" "$NFT_DIR" || return 1
+    with_file_lock "$REALM_CONF" _sync_realm_config_inner_locked
+}
+
+# --- 安装或修复 Realm 转发（全部步骤显式检查返回码；验证启动成功后再解除卸载保护） ---
 install_realm() {
-    log_info "开始部署 Realm 转发服务..."
-    mkdir -p /etc/realm
-    chmod 755 /etc/realm
+    log_info "开始部署/修复 Realm 转发服务..."
+    mkdir -p "$REALM_CONF_DIR" "$NFT_DIR" || {
+        log_err "创建 Realm 目录失败"
+        return 1
+    }
+    chmod 755 "$REALM_CONF_DIR" || return 1
+    chmod 700 "$NFT_DIR" || return 1
 
-    local arch
-    arch="$(detect_arch)"
-    local r_file=""
-    case "$arch" in
-        amd64) r_file="realm-x86_64-unknown-linux-musl.tar.gz" ;;
-        arm64) r_file="realm-aarch64-unknown-linux-musl.tar.gz" ;;
-        *)
-            log_err "Realm 暂不支持当前架构: ${arch}"
-            return 1
-            ;;
-    esac
-
-    local realm_ver="${REALM_VERSION:-}"
-    if [[ -z "$realm_ver" ]]; then
-        realm_ver="$(github_latest_tag "zhboner/realm")" || {
-            log_err "无法获取 Realm 最新版本，请检查网络或设置 REALM_VERSION"
-            return 1
-        }
-    fi
-    log_ok "Realm 目标版本: ${realm_ver}"
-
-    local tmpdir
-    tmpdir="$(make_temp_dir "realm-install")"
-    local base_url="https://github.com/zhboner/realm/releases/download/${realm_ver}"
-    local archive_path="${tmpdir}/${r_file}"
-    local sha_path="${tmpdir}/${r_file}.sha256"
-
-    log_info "下载 Realm (${base_url}/${r_file})..."
-    fetch_url "${base_url}/${r_file}" "$archive_path" 300
-
-    if [[ -n "${REALM_SHA256:-}" ]]; then
-        verify_sha256 "$archive_path" "$REALM_SHA256"
-    elif fetch_url "${base_url}/${r_file}.sha256" "$sha_path" 30 2>/dev/null; then
-        verify_sha256 "$archive_path" "$sha_path"
-    else
-        log_warn "Realm ${realm_ver} 未提供独立 .sha256，正在执行 ELF 与 --version 自检..."
+    local need_download="true"
+    if [[ -x "$REALM_BIN" && "${REALM_FORCE_REINSTALL:-0}" != "1" ]]; then
+        log_info "检测到已存在 Realm 二进制 (${REALM_BIN})，执行配置与服务修复（如需重下可设置 REALM_FORCE_REINSTALL=1）"
+        need_download="false"
     fi
 
-    tar -xzf "$archive_path" -C "$tmpdir" --no-same-owner realm
-    if [[ ! -f "${tmpdir}/realm" ]] || [[ "$(od -An -N4 -tx1 "${tmpdir}/realm" | tr -d ' \n')" != "7f454c46" ]]; then
-        log_err "解压后的 realm 二进制无效"
+    if [[ "$need_download" == "true" ]]; then
+        local arch
+        arch="$(detect_arch)" || return 1
+        local r_file=""
+        case "$arch" in
+            amd64) r_file="realm-x86_64-unknown-linux-musl.tar.gz" ;;
+            arm64) r_file="realm-aarch64-unknown-linux-musl.tar.gz" ;;
+            *)
+                log_err "Realm 暂不支持当前架构: ${arch}"
+                return 1
+                ;;
+        esac
+
+        local tmpdir
+        tmpdir="$(make_temp_dir "realm-install")" || return 1
+        local archive_path="${tmpdir}/${r_file}"
+
+        if [[ -n "${REALM_ARCHIVE:-}" ]]; then
+            if [[ ! -f "$REALM_ARCHIVE" ]]; then
+                log_err "指定的离线 Realm 包不存在: ${REALM_ARCHIVE}"
+                return 1
+            fi
+            if ! cp -p "$REALM_ARCHIVE" "$archive_path"; then
+                log_err "复制离线 Realm 包失败: ${REALM_ARCHIVE}"
+                return 1
+            fi
+            if [[ -n "${REALM_SHA256:-}" ]]; then
+                if ! verify_sha256 "$archive_path" "$REALM_SHA256"; then
+                    log_err "Realm 离线包 SHA256 校验失败，已中止安装（未替换现有二进制、未启动服务）"
+                    return 1
+                fi
+            elif [[ -n "${REALM_SHA256_FILE:-}" && -f "${REALM_SHA256_FILE}" ]]; then
+                if ! verify_sha256 "$archive_path" "$REALM_SHA256_FILE"; then
+                    log_err "Realm 离线包 SHA256SUMS 校验失败，已中止安装（未替换现有二进制、未启动服务）"
+                    return 1
+                fi
+            fi
+        else
+            local realm_ver="${REALM_VERSION:-}"
+            if [[ -z "$realm_ver" ]]; then
+                realm_ver="$(github_latest_tag "zhboner/realm")" || {
+                    log_err "无法获取 Realm 最新版本，请检查网络或设置 REALM_VERSION"
+                    return 1
+                }
+            fi
+            log_ok "Realm 目标版本: ${realm_ver}"
+            local base_url="https://github.com/zhboner/realm/releases/download/${realm_ver}"
+            local sha_path="${tmpdir}/${r_file}.sha256"
+            log_info "下载 Realm (${base_url}/${r_file})..."
+            if ! fetch_url "${base_url}/${r_file}" "$archive_path" 300; then
+                log_err "下载 Realm 压缩包失败，已中止安装（未替换现有二进制、未启动服务）"
+                return 1
+            fi
+            if [[ -n "${REALM_SHA256:-}" ]]; then
+                if ! verify_sha256 "$archive_path" "$REALM_SHA256"; then
+                    log_err "Realm 下载包 SHA256 校验失败，已中止安装（未替换现有二进制、未启动服务）"
+                    return 1
+                fi
+            elif fetch_url "${base_url}/${r_file}.sha256" "$sha_path" 30 2>/dev/null; then
+                if ! verify_sha256 "$archive_path" "$sha_path"; then
+                    log_err "Realm 下载包 SHA256 校验失败，已中止安装（未替换现有二进制、未启动服务）"
+                    return 1
+                fi
+            else
+                log_warn "Realm ${realm_ver} 未提供独立 .sha256，正在执行 ELF 与 --version 自检..."
+            fi
+        fi
+
+        if ! tar -xzf "$archive_path" -C "$tmpdir" --no-same-owner realm; then
+            log_err "解压 Realm 压缩包失败（可能包已损坏），已中止安装（未替换现有二进制、未启动服务）"
+            return 1
+        fi
+        if [[ ! -f "${tmpdir}/realm" ]]; then
+            log_err "解压后未找到 realm 二进制，已中止安装（未替换现有二进制、未启动服务）"
+            return 1
+        fi
+        local magic=""
+        magic="$(od -An -N4 -tx1 "${tmpdir}/realm" | tr -d ' \n')" || return 1
+        if [[ "$magic" != "7f454c46" ]]; then
+            log_err "解压后的 realm 二进制不是合法 ELF 文件，已中止安装（未替换现有二进制、未启动服务）"
+            return 1
+        fi
+
+        local bin_dir staged_bin
+        bin_dir="$(dirname "$REALM_BIN")"
+        mkdir -p "$bin_dir" || return 1
+        staged_bin="$(mktemp "${bin_dir}/.realm.new.XXXXXX")" || return 1
+        if ! install -m 755 "${tmpdir}/realm" "$staged_bin" || ! mv -f "$staged_bin" "$REALM_BIN"; then
+            rm -f -- "$staged_bin"
+            log_err "安装 Realm 二进制失败: ${REALM_BIN}"
+            return 1
+        fi
+    fi
+
+    log_ok "Realm 版本: $("$REALM_BIN" --version 2>/dev/null || echo '未知')"
+
+    # 启动服务前确保保留规则已恢复到运行配置（保护手工维护 TOML）
+    if ! sync_realm_config_from_rules; then
+        log_err "同步 Realm 规则配置失败，保持原有安装/卸载状态"
         return 1
     fi
 
-    install -m 755 "${tmpdir}/realm" /usr/local/bin/realm
-    log_ok "Realm 版本: $(/usr/local/bin/realm --version 2>/dev/null || echo '未知')"
-
-    with_file_lock /etc/realm/config.toml _init_realm_config_locked
-
-    cat > /etc/systemd/system/realm.service <<'EOF'
+    local realm_svc_dir staged_svc
+    realm_svc_dir="$(dirname "$REALM_SERVICE")"
+    mkdir -p "$realm_svc_dir" || return 1
+    staged_svc="$(mktemp "${realm_svc_dir}/.realm.service.XXXXXX")" || return 1
+    cat > "$staged_svc" <<EOF || { rm -f -- "$staged_svc"; return 1; }
 [Unit]
 Description=Realm Port Forwarding Service
 After=network.target network-online.target
@@ -1131,7 +1763,7 @@ After=network.target network-online.target
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/local/bin/realm -c /etc/realm/config.toml
+ExecStart=${REALM_BIN} -c ${REALM_CONF}
 Restart=on-failure
 RestartSec=3s
 LimitNOFILE=1048576
@@ -1142,43 +1774,116 @@ ProtectSystem=full
 [Install]
 WantedBy=multi-user.target
 EOF
-
-    if systemd_reload_and_start realm.service 5; then
-        log_ok "Realm 部署完成，服务已启动！"
-    else
-        log_err "Realm 启动失败，请检查: journalctl -u realm -n 30 --no-pager"
+    if ! mv -f "$staged_svc" "$REALM_SERVICE"; then
+        rm -f -- "$staged_svc"
+        log_err "写入 Realm systemd 服务文件失败: ${REALM_SERVICE}"
         return 1
     fi
+
+    if ! systemd_reload_and_start realm.service 5 || ! is_realm_running; then
+        log_err "Realm 启动失败（保持原有卸载标记），请检查: journalctl -u realm -n 30 --no-pager"
+        return 1
+    fi
+
+    rm -f -- "$REALM_UNINSTALLED_FLAG" || return 1
+    local conflicts=""
+    if conflicts="$(check_cross_engine_port_conflicts)"; then
+        log_warn "检测到与 nftables 存在重复监听端口: $(printf '%s' "$conflicts" | tr '\n' ' ')，请尽快调整以免冲突！"
+    fi
+    log_ok "Realm 部署/修复完成，服务已启动！"
+    return 0
+}
+
+# --- 子菜单：nftables 转发管理 ---
+nftables_management() {
+    while true; do
+        clear 2>/dev/null || true
+        echo "================================================"
+        echo "          nftables 转发管理"
+        echo "================================================"
+        printf '  状态: %b\n' "$(get_nft_status)"
+        echo "------------------------------------------------"
+        echo "  1. 安装或修复"
+        echo "  2. 启动转发"
+        echo "  3. 临时停止转发"
+        echo "  4. 重载规则"
+        echo "  5. 查看规则"
+        echo "  6. 卸载转发"
+        echo "  0. 返回主菜单"
+        echo "================================================"
+        local opt=""
+        read -r -p "选择 [0-6]: " opt || return 0
+        case "$opt" in
+            1) install_nftables || true ;;
+            2) start_nft_service || true ;;
+            3) stop_nft_service || true ;;
+            4) reload_nft_service || true ;;
+            5) view_nft_rules || true ;;
+            6) uninstall_nftables || true ;;
+            0) return 0 ;;
+            *) log_warn "无效选择" ;;
+        esac
+        read -r -p "按回车继续..." _ || return 0
+    done
+}
+
+# --- 子菜单：Realm 转发管理 ---
+realm_management() {
+    while true; do
+        clear 2>/dev/null || true
+        echo "================================================"
+        echo "          Realm 转发管理"
+        echo "================================================"
+        printf '  状态: %b\n' "$(get_realm_status)"
+        echo "  注: systemd 服务不支持 reload，改动请用重启"
+        echo "------------------------------------------------"
+        echo "  1. 安装或修复"
+        echo "  2. 启动服务"
+        echo "  3. 停止服务"
+        echo "  4. 重启服务"
+        echo "  5. 查看规则"
+        echo "  6. 卸载服务"
+        echo "  0. 返回主菜单"
+        echo "================================================"
+        local opt=""
+        read -r -p "选择 [0-6]: " opt || return 0
+        case "$opt" in
+            1) install_realm || true ;;
+            2) start_realm_service || true ;;
+            3) stop_realm_service || true ;;
+            4) restart_realm_service || true ;;
+            5) view_realm_rules || true ;;
+            6) uninstall_realm || true ;;
+            0) return 0 ;;
+            *) log_warn "无效选择" ;;
+        esac
+        read -r -p "按回车继续..." _ || return 0
+    done
 }
 
 # --- 主菜单 ---
 show_menu() {
-    clear
-    echo "################################################"
-    echo "#    nftables & Realm 端口转发脚本 (v${sh_ver})  #"
-    echo "################################################"
-    printf ' nftables 状态: %b\n' "$(get_nft_status)"
-    printf ' Realm 状态:    %b\n' "$(get_realm_status)"
-    printf ' 面板 状态:     %b\n' "$(get_panel_status)"
+    clear 2>/dev/null || true
+    echo "================================================"
+    echo "   nftables & Realm 端口转发管理 (v${sh_ver})"
+    echo "================================================"
+    printf '  nftables: %b\n' "$(get_nft_status)"
+    printf '  Realm:    %b\n' "$(get_realm_status)"
+    printf '  Web 面板: %b\n' "$(get_panel_status)"
     echo "------------------------------------------------"
-    echo "  1. 安装 / 重置 nftables 转发"
-    echo "  2. 安装 / 重置 Realm 转发"
-    echo "  3. 卸载转发配置"
+    echo "  1. nftables 转发管理"
+    echo "  2. Realm 转发管理"
+    echo "  3. 查看全部转发配置"
     echo "------------------------------------------------"
     echo "  4. 安装 Caddy HTTPS 代理"
-    echo "  5. 安装 Xray Reality"
+    echo "  5. 安装 Xray REALITY"
     echo "  6. 安装 Shadowsocks Rust"
-    echo "  7. 查看当前转发配置"
-    echo "  8. 查看已部署节点"
+    echo "  7. 查看已部署节点"
     echo "------------------------------------------------"
-    echo "  9. 启动 nftables 转发"
-    echo "  10. 停止 nftables 转发"
-    echo "  11. 重载 nftables 转发"
-    echo "------------------------------------------------"
-    echo "  12. 更新脚本"
-    echo "  13. 面板管理"
+    echo "  8. Web 面板管理"
+    echo "  9. 更新脚本"
     echo "  0. 退出脚本"
-    echo "################################################"
+    echo "================================================"
 }
 
 main() {
@@ -1188,25 +1893,23 @@ main() {
     while true; do
         show_menu
         local opt=""
-        read -r -p "选择 [0-13]: " opt
+        read -r -p "选择 [0-9]: " opt || exit 0
         case "$opt" in
-            1)  install_nftables || true ;;
-            2)  install_realm || true ;;
-            3)  uninstall_nftables || true ;;
-            4)  run_proxy_script "https.sh" || true ;;
-            5)  run_proxy_script "reality.sh" || true ;;
-            6)  run_proxy_script "ss-rust.sh" || true ;;
-            7)  view_rules || true ;;
-            8)  view_nodes || true ;;
-            9)  start_service || true ;;
-            10) stop_service || true ;;
-            11) restart_service || true ;;
-            12) Update_Shell || true ;;
-            13) panel_management || true ;;
-            0)  exit 0 ;;
-            *)  log_warn "无效选择" ;;
+            1) nftables_management || true ;;
+            2) realm_management || true ;;
+            3) view_all_rules || true ;;
+            4) run_proxy_script "https.sh" || true ;;
+            5) run_proxy_script "reality.sh" || true ;;
+            6) run_proxy_script "ss-rust.sh" || true ;;
+            7) view_nodes || true ;;
+            8) panel_management || true ;;
+            9) Update_Shell || true ;;
+            0) exit 0 ;;
+            *) log_warn "无效选择" ;;
         esac
-        [[ "$opt" != "0" ]] && read -r -p "按回车返回..." _
+        if [[ "$opt" != "0" && "$opt" != "1" && "$opt" != "2" && "$opt" != "8" ]]; then
+            read -r -p "按回车返回..." _ || exit 0
+        fi
     done
 }
 

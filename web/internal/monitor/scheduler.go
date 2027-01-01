@@ -93,6 +93,9 @@ func (s *Scheduler) probeTargets(ctx context.Context, rules []nft.ForwardRule) m
 }
 
 func (s *Scheduler) RunOnce(ctx context.Context) {
+	if s.nftMgr != nil && s.nftMgr.IsUninstalled() {
+		return
+	}
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	// Query ONLY chain forward (reduces JSON payload & allocation by >30% vs full table).
 	out, err := s.runner.Output(cctx, "nft", "-j", "list", "chain", "inet", "nft_forward", "forward")

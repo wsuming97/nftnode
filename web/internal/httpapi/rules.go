@@ -42,7 +42,7 @@ func (s *Server) handleAddRule(c *gin.Context) {
 	rule, err := s.NftMgr.AddRule(c.Request.Context(), input)
 	if err != nil {
 		switch {
-		case errors.Is(err, nft.ErrPortConflict):
+		case errors.Is(err, nft.ErrPortConflict), errors.Is(err, nft.ErrEngineUninstalled):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		default:
 			if isValidationErr(err) {
@@ -67,6 +67,10 @@ func (s *Server) handleBatchAddRules(c *gin.Context) {
 
 	added, failed, err := s.NftMgr.BatchAddRules(c.Request.Context(), input.Rules)
 	if err != nil {
+		if errors.Is(err, nft.ErrEngineUninstalled) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -88,7 +92,7 @@ func (s *Server) handleUpdateRule(c *gin.Context) {
 		switch {
 		case errors.Is(err, nft.ErrRuleNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-		case errors.Is(err, nft.ErrPortConflict):
+		case errors.Is(err, nft.ErrPortConflict), errors.Is(err, nft.ErrEngineUninstalled):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		default:
 			if isValidationErr(err) {
@@ -105,11 +109,14 @@ func (s *Server) handleUpdateRule(c *gin.Context) {
 func (s *Server) handleDeleteRule(c *gin.Context) {
 	id := c.Param("id")
 	if err := s.NftMgr.DeleteRule(c.Request.Context(), id); err != nil {
-		if errors.Is(err, nft.ErrRuleNotFound) {
+		switch {
+		case errors.Is(err, nft.ErrRuleNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-			return
+		case errors.Is(err, nft.ErrEngineUninstalled):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "规则已删除"})
@@ -118,11 +125,14 @@ func (s *Server) handleDeleteRule(c *gin.Context) {
 func (s *Server) handleResetRule(c *gin.Context) {
 	id := c.Param("id")
 	if err := s.NftMgr.ResetRuleUsage(c.Request.Context(), id); err != nil {
-		if errors.Is(err, nft.ErrRuleNotFound) {
+		switch {
+		case errors.Is(err, nft.ErrRuleNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-			return
+		case errors.Is(err, nft.ErrEngineUninstalled):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "流量已重置并恢复"})
@@ -141,6 +151,8 @@ func (s *Server) handleUpdateQuota(c *gin.Context) {
 		switch {
 		case errors.Is(err, nft.ErrRuleNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		case errors.Is(err, nft.ErrEngineUninstalled):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		default:
 			if isValidationErr(err) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -167,7 +179,7 @@ func (s *Server) handleSetRuleEnabled(c *gin.Context) {
 		switch {
 		case errors.Is(err, nft.ErrRuleNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-		case errors.Is(err, nft.ErrQuotaExceeded):
+		case errors.Is(err, nft.ErrQuotaExceeded), errors.Is(err, nft.ErrEngineUninstalled):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

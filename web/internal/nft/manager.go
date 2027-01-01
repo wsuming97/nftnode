@@ -2,6 +2,7 @@ package nft
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,9 +21,10 @@ import (
 )
 
 var (
-	ErrRuleNotFound  = errors.New("规则不存在")
-	ErrPortConflict  = errors.New("端口已被占用")
-	ErrQuotaExceeded = errors.New("流量已超额，请先重置流量或调高配额后再启用")
+	ErrRuleNotFound      = errors.New("规则不存在")
+	ErrPortConflict      = errors.New("端口已被占用")
+	ErrQuotaExceeded     = errors.New("流量已超额，请先重置流量或调高配额后再启用")
+	ErrEngineUninstalled = errors.New("nftables 转发引擎已卸载，请先通过脚本菜单重新安装后再操作")
 )
 
 type RuleInput struct {
@@ -59,10 +61,12 @@ type CounterSnapState struct {
 }
 
 // Manager manages nftables forwarding rules with split locks:
-// - rulesMu (RWMutex): protects in-memory rules slice, lastCounterSnap, rulesGen, and dirty flag.
-//   Never held across DNS network I/O or `nft` subprocess execution!
+// - portMu (optional shared outer mutex): coordinates cross-engine port checks and writes.
 // - applyMu (Mutex): serializes write/apply operations so an older generation never overwrites a newer one.
+// - rulesMu (RWMutex, leaf lock): protects in-memory rules slice, lastCounterSnap, rulesGen, and dirty flag.
+//   Never held across DNS network I/O, external engine checks, or `nft` subprocess execution!
 type Manager struct {
+	portMu          *sync.Mutex
 	rulesMu         sync.RWMutex
 	applyMu         sync.Mutex
 	rules           []ForwardRule
@@ -75,13 +79,20 @@ type Manager struct {
 	appliedGen      uint64
 	dirty           bool
 
-	configPath      string
-	rulesPath       string
-	runner          CommandRunner
-	dns             *DNSResolver
-	nowFn           func() time.Time
-	onTrafficDelta  func(now time.Time, perRule map[string]uint64)
-	persistStepHook func(step string) error // test-only fault injection ("prepare"|"rules"|"commit")
+	diskExists     bool
+	diskHash       [32]byte
+	diskModTime    time.Time
+	diskSize       int64
+	wasUninstalled bool
+
+	configPath       string
+	rulesPath        string
+	runner           CommandRunner
+	dns              *DNSResolver
+	nowFn            func() time.Time
+	onTrafficDelta   func(now time.Time, perRule map[string]uint64)
+	externalPortUsed func(port string) bool
+	persistStepHook  func(step string) error // test-only fault injection ("prepare"|"rules"|"commit")
 }
 
 func NewManager(configPath, rulesPath string, runner CommandRunner, dns *DNSResolver) *Manager {
@@ -118,40 +129,60 @@ func (m *Manager) SetTrafficDeltaHook(fn func(now time.Time, perRule map[string]
 	m.rulesMu.Unlock()
 }
 
-// Load reads rules.json from disk, migrating legacy unversioned records once without ever
-// resurrecting intentionally disabled rules in SchemaVersion >= 2.
-func (m *Manager) Load() error {
-	dir := filepath.Dir(m.rulesPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("创建规则目录失败 %s: %w", dir, err)
-	}
-
+// SetExternalPortChecker registers an optional cross-engine port conflict predicate (e.g. Realm listen ports).
+func (m *Manager) SetExternalPortChecker(fn func(port string) bool) {
 	m.rulesMu.Lock()
-	defer m.rulesMu.Unlock()
+	m.externalPortUsed = fn
+	m.rulesMu.Unlock()
+}
 
-	var rawBytes []byte
-	err := store.WithFileLock(m.rulesPath, func() error {
-		var rerr error
-		rawBytes, rerr = os.ReadFile(m.rulesPath)
-		if rerr != nil {
-			if os.IsNotExist(rerr) {
-				m.rules = []ForwardRule{}
-				return m.saveRulesFileLocked()
-			}
-			return rerr
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if rawBytes == nil {
-		return nil
-	}
+// SetPortCoordLock attaches a shared outer mutex coordinating cross-engine port checks and writes.
+func (m *Manager) SetPortCoordLock(mu *sync.Mutex) {
+	m.portMu = mu
+}
 
+func (m *Manager) lockPortCoord() func() {
+	if m.portMu == nil {
+		return func() {}
+	}
+	m.portMu.Lock()
+	return m.portMu.Unlock
+}
+
+// UninstalledMarkerPath returns the sentinel file path created by uninstall_nftables.
+func (m *Manager) UninstalledMarkerPath() string {
+	return filepath.Join(filepath.Dir(m.rulesPath), ".nft-uninstalled")
+}
+
+// IsUninstalled reports whether nftables forwarding was explicitly uninstalled via script.
+func (m *Manager) IsUninstalled() bool {
+	_, err := os.Stat(m.UninstalledMarkerPath())
+	return err == nil
+}
+
+func (m *Manager) recordDiskStateLocked(raw []byte) {
+	m.diskExists = true
+	m.diskHash = sha256.Sum256(raw)
+	if info, err := os.Stat(m.rulesPath); err == nil {
+		m.diskModTime = info.ModTime()
+		m.diskSize = info.Size()
+	}
+}
+
+func (m *Manager) clearDiskStateLocked() {
+	m.diskExists = false
+	m.diskHash = [32]byte{}
+	m.diskModTime = time.Time{}
+	m.diskSize = 0
+}
+
+func normalizeLoadedRules(rawBytes []byte) ([]ForwardRule, bool, error) {
 	var loaded []ForwardRule
 	if err := json.Unmarshal(rawBytes, &loaded); err != nil {
-		return err
+		return nil, false, err
+	}
+	if loaded == nil {
+		loaded = []ForwardRule{}
 	}
 	var rawFlags []struct {
 		Enabled *bool `json:"enabled"`
@@ -193,11 +224,165 @@ func (m *Manager) Load() error {
 			changed = true
 		}
 	}
+	return loaded, changed, nil
+}
+
+// syncFromDiskLocked synchronizes in-memory rules and counter snapshot baseline with disk
+// so external script DELETE/reinstall changes take effect immediately without resurrecting stale rules.
+// Caller must hold rulesMu.Lock().
+func (m *Manager) syncFromDiskLocked() error {
+	uninstalled := m.IsUninstalled()
+	if uninstalled {
+		m.wasUninstalled = true
+	}
+
+	var rawBytes []byte
+	var missing bool
+	var modTime time.Time
+	var size int64
+	err := store.WithFileLock(m.rulesPath, func() error {
+		var rerr error
+		rawBytes, rerr = os.ReadFile(m.rulesPath)
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				missing = true
+				return nil
+			}
+			return rerr
+		}
+		if info, serr := os.Stat(m.rulesPath); serr == nil {
+			modTime = info.ModTime()
+			size = info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if missing {
+		if m.diskExists || m.wasUninstalled || uninstalled {
+			m.rules = []ForwardRule{}
+			m.lastCounterSnap = make(map[string]RuleCounter)
+			m.persistedSnap = make(map[string]RuleCounter)
+			m.persistedTotals = make(map[string]uint64)
+			m.snapLoaded = false
+			m.dirty = false
+			m.clearDiskStateLocked()
+			m.rulesGen++
+		}
+		if !uninstalled {
+			m.wasUninstalled = false
+		}
+		return nil
+	}
+
+	sum := sha256.Sum256(rawBytes)
+	if !m.diskExists || sum != m.diskHash || m.wasUninstalled {
+		loaded, _, err := normalizeLoadedRules(rawBytes)
+		if err != nil {
+			return err
+		}
+		m.rules = loaded
+		m.rulesGen++
+		m.dirty = false
+		m.persistedTotals = rulesTotalsMap(m.rules)
+		m.diskExists = true
+		m.diskHash = sum
+		m.diskModTime = modTime
+		m.diskSize = size
+		m.loadCounterSnapLocked()
+	}
+	if !uninstalled {
+		m.wasUninstalled = false
+	}
+	return nil
+}
+
+func (m *Manager) syncForRead() {
+	uninstalled := m.IsUninstalled()
+	info, statErr := os.Stat(m.rulesPath)
+
+	m.rulesMu.RLock()
+	needSync := false
+	switch {
+	case uninstalled != m.wasUninstalled:
+		needSync = true
+	case os.IsNotExist(statErr):
+		needSync = m.diskExists
+	case statErr == nil:
+		needSync = !m.diskExists || info.Size() != m.diskSize || !info.ModTime().Equal(m.diskModTime)
+	}
+	m.rulesMu.RUnlock()
+
+	if needSync {
+		m.rulesMu.Lock()
+		_ = m.syncFromDiskLocked()
+		m.rulesMu.Unlock()
+	}
+}
+
+// Load reads rules.json from disk, migrating legacy unversioned records once without ever
+// resurrecting intentionally disabled rules in SchemaVersion >= 2.
+func (m *Manager) Load() error {
+	dir := filepath.Dir(m.rulesPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("创建规则目录失败 %s: %w", dir, err)
+	}
+
+	m.rulesMu.Lock()
+	defer m.rulesMu.Unlock()
+
+	uninstalled := m.IsUninstalled()
+	if uninstalled {
+		m.wasUninstalled = true
+	}
+
+	var rawBytes []byte
+	var modTime time.Time
+	var size int64
+	err := store.WithFileLock(m.rulesPath, func() error {
+		var rerr error
+		rawBytes, rerr = os.ReadFile(m.rulesPath)
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				m.rules = []ForwardRule{}
+				m.clearDiskStateLocked()
+				if m.IsUninstalled() {
+					return nil
+				}
+				return m.saveRulesFileLocked()
+			}
+			return rerr
+		}
+		if info, serr := os.Stat(m.rulesPath); serr == nil {
+			modTime = info.ModTime()
+			size = info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if rawBytes == nil {
+		return nil
+	}
+
+	loaded, changed, err := normalizeLoadedRules(rawBytes)
+	if err != nil {
+		return err
+	}
 	m.rules = loaded
 	m.rulesGen++
 	m.persistedTotals = rulesTotalsMap(m.rules)
+	m.diskExists = true
+	m.diskHash = sha256.Sum256(rawBytes)
+	m.diskModTime = modTime
+	m.diskSize = size
+	if !uninstalled {
+		m.wasUninstalled = false
+	}
 	m.loadCounterSnapLocked()
-	if changed {
+	if changed && !m.IsUninstalled() {
 		return m.saveRulesLocked()
 	}
 	return nil
@@ -302,8 +487,10 @@ func (m *Manager) loadCounterSnapLocked() {
 			m.lastCounterSnap = recovered
 			m.persistedSnap = cloneCounterMap(recovered)
 			m.snapLoaded = true
-			if serr := m.saveCommittedSnapLocked(recovered); serr != nil {
-				log.Printf("[nft] 恢复后重写 counter_snap.json 失败: %v", serr)
+			if !m.IsUninstalled() {
+				if serr := m.saveCommittedSnapLocked(recovered); serr != nil && !errors.Is(serr, ErrEngineUninstalled) {
+					log.Printf("[nft] 恢复后重写 counter_snap.json 失败: %v", serr)
+				}
 			}
 			return
 		}
@@ -333,11 +520,17 @@ func (m *Manager) loadCounterSnapLocked() {
 func (m *Manager) writeCounterSnapFile(doc CounterSnapState) error {
 	snapPath := m.counterSnapPath()
 	return store.WithFileLock(snapPath, func() error {
+		if m.IsUninstalled() {
+			return ErrEngineUninstalled
+		}
 		return store.SaveJSON(snapPath, doc, 0600)
 	})
 }
 
 func (m *Manager) saveCommittedSnapLocked(snap map[string]RuleCounter) error {
+	if m.IsUninstalled() {
+		return ErrEngineUninstalled
+	}
 	next := cloneCounterMap(snap)
 	totals := cloneTotalsMap(m.persistedTotals)
 	if totals == nil {
@@ -369,6 +562,9 @@ func (m *Manager) persistRulesAndSnapLocked(nextSnap map[string]RuleCounter) (ru
 	hook := m.persistStepHook
 
 	lockErr := store.WithFileLock(m.rulesPath, func() error {
+		if m.IsUninstalled() {
+			return ErrEngineUninstalled
+		}
 		// Step A: record durable "pending" intent in counter_snap.json before touching rules.json.
 		if hook != nil {
 			if herr := hook("prepare"); herr != nil {
@@ -453,12 +649,14 @@ func (m *Manager) persistRulesAndSnapLocked(nextSnap map[string]RuleCounter) (ru
 
 // Snapshot returns a copy of all rules without blocking writers for long.
 func (m *Manager) Snapshot() []ForwardRule {
+	m.syncForRead()
 	m.rulesMu.RLock()
 	defer m.rulesMu.RUnlock()
 	return copyRules(m.rules)
 }
 
 func (m *Manager) Page(page, size int) ([]ForwardRule, int) {
+	m.syncForRead()
 	m.rulesMu.RLock()
 	defer m.rulesMu.RUnlock()
 	total := len(m.rules)
@@ -476,10 +674,11 @@ func (m *Manager) Page(page, size int) ([]ForwardRule, int) {
 }
 
 func (m *Manager) HasLocalPort(port string) bool {
+	m.syncForRead()
 	m.rulesMu.RLock()
 	defer m.rulesMu.RUnlock()
 	for _, r := range m.rules {
-		if r.LocalPort == port {
+		if validation.PortsEqual(r.LocalPort, port) {
 			return true
 		}
 	}
@@ -487,6 +686,7 @@ func (m *Manager) HasLocalPort(port string) bool {
 }
 
 func (m *Manager) Stats() (totalRules, activeCount, suspended int, totalUsed uint64) {
+	m.syncForRead()
 	m.rulesMu.RLock()
 	defer m.rulesMu.RUnlock()
 	totalRules = len(m.rules)
@@ -516,15 +716,24 @@ func (m *Manager) saveRulesLocked() error {
 }
 
 func (m *Manager) saveRulesFileLocked() error {
+	if m.IsUninstalled() {
+		return ErrEngineUninstalled
+	}
 	cp := copyRules(m.rules)
 	for i := range cp {
 		cp[i].Reachable = nil // never persist transient probe state
 	}
-	if err := store.SaveJSON(m.rulesPath, cp, 0600); err != nil {
+	data, err := json.MarshalIndent(cp, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if err := store.AtomicWriteFile(m.rulesPath, data, 0600, false); err != nil {
 		return err
 	}
 	m.dirty = false
 	m.persistedTotals = rulesTotalsMap(m.rules)
+	m.recordDiskStateLocked(data)
 	return nil
 }
 
@@ -573,6 +782,9 @@ func (m *Manager) sampleAndMergeCounters(ctx context.Context) {
 // memory WITHOUT invoking the hourly traffic hook, allowing transactional callers (like
 // FlushCounters) to fire the hook only after rules.json is durably persisted.
 func (m *Manager) sampleAndMergeCountersDeferred(ctx context.Context) (time.Time, map[string]uint64, func(time.Time, map[string]uint64)) {
+	if m.IsUninstalled() {
+		return time.Time{}, nil, nil
+	}
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	out, err := m.runner.Output(cctx, "nft", "-j", "list", "chain", "inet", "nft_forward", "forward")
@@ -622,10 +834,27 @@ func (m *Manager) sampleAndMergeCountersDeferred(ctx context.Context) (time.Time
 // consistently via two-phase commit without reloading nftables, and invokes the hourly
 // traffic hook ONLY after rules.json has been durably written.
 func (m *Manager) FlushCounters(ctx context.Context) error {
+	if m.IsUninstalled() {
+		m.rulesMu.Lock()
+		_ = m.syncFromDiskLocked()
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
+	if m.IsUninstalled() {
+		m.rulesMu.Lock()
+		_ = m.syncFromDiskLocked()
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
+
 	m.rulesMu.Lock()
+	if err := m.syncFromDiskLocked(); err != nil {
+		m.rulesMu.Unlock()
+		return err
+	}
 	backupRules := copyRules(m.rules)
 	prevSnap := cloneCounterMap(m.lastCounterSnap)
 	prevDirty := m.dirty
@@ -635,6 +864,11 @@ func (m *Manager) FlushCounters(ctx context.Context) error {
 	now, hourlyDeltas, hook := m.sampleAndMergeCountersDeferred(ctx)
 
 	m.rulesMu.Lock()
+	if m.IsUninstalled() {
+		_ = m.syncFromDiskLocked()
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
 	if m.dirty {
 		rulesCommitted, err := m.persistRulesAndSnapLocked(m.lastCounterSnap)
 		if err != nil && !rulesCommitted {
@@ -665,8 +899,14 @@ func (m *Manager) ClearCounterSnap() {
 	m.rulesMu.Lock()
 	empty := make(map[string]RuleCounter)
 	m.lastCounterSnap = empty
+	m.persistedSnap = make(map[string]RuleCounter)
+	if m.IsUninstalled() {
+		m.snapLoaded = false
+		m.rulesMu.Unlock()
+		return
+	}
 	m.snapLoaded = true
-	if err := m.saveCommittedSnapLocked(empty); err != nil {
+	if err := m.saveCommittedSnapLocked(empty); err != nil && !errors.Is(err, ErrEngineUninstalled) {
 		log.Printf("[nft] 清空 counter_snap.json 失败: %v", err)
 	}
 	m.rulesMu.Unlock()
@@ -681,7 +921,19 @@ func (m *Manager) ApplyCurrent(ctx context.Context) error {
 }
 
 func (m *Manager) applyCurrentUnderApplyMu(ctx context.Context, sampleFirst bool) error {
+	if m.IsUninstalled() {
+		m.rulesMu.Lock()
+		_ = m.syncFromDiskLocked()
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
 	if sampleFirst {
+		m.rulesMu.Lock()
+		if err := m.syncFromDiskLocked(); err != nil {
+			m.rulesMu.Unlock()
+			return err
+		}
+		m.rulesMu.Unlock()
 		m.sampleAndMergeCounters(ctx)
 	}
 
@@ -702,6 +954,11 @@ func (m *Manager) applyCurrentUnderApplyMu(ctx context.Context, sampleFirst bool
 	if len(needResolve) > 0 {
 		resMap := m.dns.ResolveBatch(ctx, needResolve, true)
 		m.rulesMu.Lock()
+		if m.IsUninstalled() {
+			_ = m.syncFromDiskLocked()
+			m.rulesMu.Unlock()
+			return ErrEngineUninstalled
+		}
 		for i := range m.rules {
 			target := strings.Trim(m.rules[i].RemoteAddr, "[]")
 			if res, ok := resMap[target]; ok && res.Err == nil && res.IP != "" {
@@ -724,25 +981,32 @@ func (m *Manager) applyCurrentUnderApplyMu(ctx context.Context, sampleFirst bool
 	m.rulesMu.RUnlock()
 
 	if err := m.writeAndLoadNft(ctx, snap); err != nil {
-		m.rulesMu.Lock()
-		if m.dirty {
-			_ = m.saveRulesLocked()
+		if !errors.Is(err, ErrEngineUninstalled) {
+			m.rulesMu.Lock()
+			if m.dirty && !m.IsUninstalled() {
+				_ = m.saveRulesLocked()
+			}
+			m.rulesMu.Unlock()
 		}
-		m.rulesMu.Unlock()
 		return err
 	}
 
 	m.rulesMu.Lock()
+	if m.IsUninstalled() {
+		_ = m.syncFromDiskLocked()
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
 	if gen > m.appliedGen {
 		m.appliedGen = gen
 	}
 	// Kernel table reload succeeded and reset kernel counters to 0.
 	emptySnap := make(map[string]RuleCounter)
 	if m.dirty {
-		if rulesCommitted, perr := m.persistRulesAndSnapLocked(emptySnap); perr != nil {
+		if rulesCommitted, perr := m.persistRulesAndSnapLocked(emptySnap); perr != nil && !errors.Is(perr, ErrEngineUninstalled) {
 			log.Printf("[nft] 重载后持久化规则与基线失败 (rulesCommitted=%v): %v", rulesCommitted, perr)
 		}
-	} else if serr := m.saveCommittedSnapLocked(emptySnap); serr != nil {
+	} else if serr := m.saveCommittedSnapLocked(emptySnap); serr != nil && !errors.Is(serr, ErrEngineUninstalled) {
 		log.Printf("[nft] 重载后写入 counter_snap.json 失败: %v", serr)
 	}
 	m.lastCounterSnap = emptySnap
@@ -752,8 +1016,14 @@ func (m *Manager) applyCurrentUnderApplyMu(ctx context.Context, sampleFirst bool
 }
 
 func (m *Manager) writeAndLoadNft(ctx context.Context, snap []ForwardRule) error {
+	if m.IsUninstalled() {
+		return ErrEngineUninstalled
+	}
 	content := RenderConfig(snap)
 	return store.WithFileLock(m.configPath, func() error {
+		if m.IsUninstalled() {
+			return ErrEngineUninstalled
+		}
 		dir := filepath.Dir(m.configPath)
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return fmt.Errorf("创建配置目录失败 %s: %w", dir, err)
@@ -812,13 +1082,21 @@ func initialLastResetTime(now time.Time, resetDay int) string {
 }
 
 // AddRule validates, adds, persists, and applies a single forwarding rule with rollback on failure.
+// Strict lock order: portMu -> applyMu -> (externalPortUsed outside rulesMu) -> rulesMu.
 func (m *Manager) AddRule(ctx context.Context, input RuleInput) (ForwardRule, error) {
-	if !validation.ValidatePort(input.LocalPort) {
+	if m.IsUninstalled() {
+		return ForwardRule{}, ErrEngineUninstalled
+	}
+	normLocal, ok := validation.NormalizePort(input.LocalPort)
+	if !ok {
 		return ForwardRule{}, fmt.Errorf("本机端口无效 (1-65535)")
 	}
-	if !validation.ValidatePort(input.RemotePort) {
+	normRemote, ok := validation.NormalizePort(input.RemotePort)
+	if !ok {
 		return ForwardRule{}, fmt.Errorf("目标端口无效 (1-65535)")
 	}
+	input.LocalPort = normLocal
+	input.RemotePort = normRemote
 	if !validation.ValidateAddress(input.RemoteAddr) {
 		return ForwardRule{}, fmt.Errorf("目标地址无效，请输入合法的 IPv4/IPv6/域名")
 	}
@@ -846,14 +1124,43 @@ func (m *Manager) AddRule(ctx context.Context, input RuleInput) (ForwardRule, er
 		}
 	}
 
+	unlockPort := m.lockPortCoord()
+	defer unlockPort()
+
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
+
+	m.rulesMu.Lock()
+	if err := m.syncFromDiskLocked(); err != nil {
+		m.rulesMu.Unlock()
+		return ForwardRule{}, fmt.Errorf("读取规则失败: %w", err)
+	}
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return ForwardRule{}, ErrEngineUninstalled
+	}
+	extCheck := m.externalPortUsed
+	for _, r := range m.rules {
+		if validation.PortsEqual(r.LocalPort, input.LocalPort) {
+			m.rulesMu.Unlock()
+			return ForwardRule{}, fmt.Errorf("%w: 端口 %s 已存在", ErrPortConflict, input.LocalPort)
+		}
+	}
+	m.rulesMu.Unlock()
+
+	if extCheck != nil && extCheck(input.LocalPort) {
+		return ForwardRule{}, fmt.Errorf("%w: 本机端口 %s 已被 Realm 转发规则占用", ErrPortConflict, input.LocalPort)
+	}
 
 	m.sampleAndMergeCounters(ctx)
 
 	m.rulesMu.Lock()
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return ForwardRule{}, ErrEngineUninstalled
+	}
 	for _, r := range m.rules {
-		if r.LocalPort == input.LocalPort {
+		if validation.PortsEqual(r.LocalPort, input.LocalPort) {
 			m.rulesMu.Unlock()
 			return ForwardRule{}, fmt.Errorf("%w: 端口 %s 已存在", ErrPortConflict, input.LocalPort)
 		}
@@ -878,19 +1185,28 @@ func (m *Manager) AddRule(ctx context.Context, input RuleInput) (ForwardRule, er
 	if err := m.saveRulesLocked(); err != nil {
 		m.rules = backup
 		m.rulesMu.Unlock()
+		if errors.Is(err, ErrEngineUninstalled) {
+			return ForwardRule{}, ErrEngineUninstalled
+		}
 		return ForwardRule{}, fmt.Errorf("保存规则失败: %w", err)
 	}
 	m.rulesMu.Unlock()
 
 	if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
-		m.rollback(ctx, backup)
+		if !errors.Is(err, ErrEngineUninstalled) {
+			m.rollback(ctx, backup)
+		}
 		return ForwardRule{}, err
 	}
 	return newRule, nil
 }
 
 // BatchAddRules adds multiple rules in one atomic apply.
+// Strict lock order: portMu -> applyMu -> (externalPortUsed outside rulesMu) -> rulesMu.
 func (m *Manager) BatchAddRules(ctx context.Context, items []RuleInput) (int, []string, error) {
+	if m.IsUninstalled() {
+		return 0, nil, ErrEngineUninstalled
+	}
 	// Pre-resolve unique domains outside locks.
 	var domains []string
 	for _, it := range items {
@@ -901,23 +1217,56 @@ func (m *Manager) BatchAddRules(ctx context.Context, items []RuleInput) (int, []
 	}
 	resolved := m.dns.ResolveBatch(ctx, domains, true)
 
+	unlockPort := m.lockPortCoord()
+	defer unlockPort()
+
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
+
+	m.rulesMu.Lock()
+	if err := m.syncFromDiskLocked(); err != nil {
+		m.rulesMu.Unlock()
+		return 0, nil, fmt.Errorf("读取规则失败: %w", err)
+	}
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return 0, nil, ErrEngineUninstalled
+	}
+	extCheck := m.externalPortUsed
+	m.rulesMu.Unlock()
+
+	// Check external engine ports strictly OUTSIDE rulesMu to eliminate lock-order inversion deadlocks.
+	extOccupied := make(map[string]bool)
+	if extCheck != nil {
+		for _, item := range items {
+			if normLP, ok := validation.NormalizePort(item.LocalPort); ok {
+				if _, seen := extOccupied[normLP]; !seen {
+					extOccupied[normLP] = extCheck(normLP)
+				}
+			}
+		}
+	}
 
 	m.sampleAndMergeCounters(ctx)
 
 	m.rulesMu.Lock()
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return 0, nil, ErrEngineUninstalled
+	}
 	backup := copyRules(m.rules)
 	added := 0
 	failed := []string{}
 	now := m.nowFn()
 
 	for _, item := range items {
-		if !validation.ValidatePort(item.LocalPort) {
+		normLP, ok := validation.NormalizePort(item.LocalPort)
+		if !ok {
 			failed = append(failed, fmt.Sprintf("端口 %s 无效", item.LocalPort))
 			continue
 		}
-		if !validation.ValidatePort(item.RemotePort) {
+		normRP, ok := validation.NormalizePort(item.RemotePort)
+		if !ok {
 			failed = append(failed, fmt.Sprintf("目标端口 %s 无效", item.RemotePort))
 			continue
 		}
@@ -926,27 +1275,31 @@ func (m *Manager) BatchAddRules(ctx context.Context, items []RuleInput) (int, []
 			continue
 		}
 		if !validation.ValidateQuotaGB(item.QuotaGB) || !validation.ValidateResetDay(item.ResetDay) {
-			failed = append(failed, fmt.Sprintf("端口 %s 配额或重置日无效", item.LocalPort))
+			failed = append(failed, fmt.Sprintf("端口 %s 配额或重置日无效", normLP))
 			continue
 		}
 		normGroup := ""
 		if item.Group != nil {
 			g, ok := validation.NormalizeGroup(*item.Group)
 			if !ok {
-				failed = append(failed, fmt.Sprintf("端口 %s 分组名称无效", item.LocalPort))
+				failed = append(failed, fmt.Sprintf("端口 %s 分组名称无效", normLP))
 				continue
 			}
 			normGroup = g
 		}
 		exists := false
 		for _, r := range m.rules {
-			if r.LocalPort == item.LocalPort {
+			if validation.PortsEqual(r.LocalPort, normLP) {
 				exists = true
 				break
 			}
 		}
 		if exists {
-			failed = append(failed, fmt.Sprintf("端口 %s 已存在", item.LocalPort))
+			failed = append(failed, fmt.Sprintf("端口 %s 已存在", normLP))
+			continue
+		}
+		if extOccupied[normLP] {
+			failed = append(failed, fmt.Sprintf("端口 %s 已被 Realm 转发规则占用", normLP))
 			continue
 		}
 
@@ -957,9 +1310,9 @@ func (m *Manager) BatchAddRules(ctx context.Context, items []RuleInput) (int, []
 		}
 		m.rules = append(m.rules, ForwardRule{
 			ID:             uuid.New().String()[:8],
-			LocalPort:      item.LocalPort,
+			LocalPort:      normLP,
 			RemoteAddr:     item.RemoteAddr,
-			RemotePort:     item.RemotePort,
+			RemotePort:     normRP,
 			Note:           item.Note,
 			Group:          normGroup,
 			QuotaGB:        item.QuotaGB,
@@ -979,12 +1332,17 @@ func (m *Manager) BatchAddRules(ctx context.Context, items []RuleInput) (int, []
 	if err := m.saveRulesLocked(); err != nil {
 		m.rules = backup
 		m.rulesMu.Unlock()
+		if errors.Is(err, ErrEngineUninstalled) {
+			return 0, failed, ErrEngineUninstalled
+		}
 		return 0, failed, fmt.Errorf("保存规则失败: %w", err)
 	}
 	m.rulesMu.Unlock()
 
 	if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
-		m.rollback(ctx, backup)
+		if !errors.Is(err, ErrEngineUninstalled) {
+			m.rollback(ctx, backup)
+		}
 		return 0, failed, err
 	}
 	return added, failed, nil
@@ -993,11 +1351,22 @@ func (m *Manager) BatchAddRules(ctx context.Context, items []RuleInput) (int, []
 // UpdateRule edits an existing rule; clears LastResolvedIP when RemoteAddr changes and avoids wiping
 // existing usage when ResetDay is newly configured past the current day of month.
 func (m *Manager) UpdateRule(ctx context.Context, id string, input RuleInput) error {
-	if input.LocalPort != "" && !validation.ValidatePort(input.LocalPort) {
-		return fmt.Errorf("本机端口无效 (1-65535)")
+	if m.IsUninstalled() {
+		return ErrEngineUninstalled
 	}
-	if input.RemotePort != "" && !validation.ValidatePort(input.RemotePort) {
-		return fmt.Errorf("目标端口无效 (1-65535)")
+	if input.LocalPort != "" {
+		normLP, ok := validation.NormalizePort(input.LocalPort)
+		if !ok {
+			return fmt.Errorf("本机端口无效 (1-65535)")
+		}
+		input.LocalPort = normLP
+	}
+	if input.RemotePort != "" {
+		normRP, ok := validation.NormalizePort(input.RemotePort)
+		if !ok {
+			return fmt.Errorf("目标端口无效 (1-65535)")
+		}
+		input.RemotePort = normRP
 	}
 	if input.RemoteAddr != "" && !validation.ValidateAddress(input.RemoteAddr) {
 		return fmt.Errorf("目标地址无效，请输入合法的 IPv4/IPv6/域名")
@@ -1025,15 +1394,38 @@ func (m *Manager) UpdateRule(ctx context.Context, id string, input RuleInput) er
 		}
 	}
 
+	unlockPort := m.lockPortCoord()
+	defer unlockPort()
+
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
+
+	m.rulesMu.Lock()
+	if err := m.syncFromDiskLocked(); err != nil {
+		m.rulesMu.Unlock()
+		return fmt.Errorf("读取规则失败: %w", err)
+	}
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
+	extCheck := m.externalPortUsed
+	m.rulesMu.Unlock()
+
+	if input.LocalPort != "" && extCheck != nil && extCheck(input.LocalPort) {
+		return fmt.Errorf("%w: 本机端口 %s 已被 Realm 转发规则占用", ErrPortConflict, input.LocalPort)
+	}
 
 	m.sampleAndMergeCounters(ctx)
 
 	m.rulesMu.Lock()
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
 	if input.LocalPort != "" {
 		for _, r := range m.rules {
-			if r.ID != id && r.LocalPort == input.LocalPort {
+			if r.ID != id && validation.PortsEqual(r.LocalPort, input.LocalPort) {
 				m.rulesMu.Unlock()
 				return fmt.Errorf("%w: 本机端口 %s 已被其他规则占用", ErrPortConflict, input.LocalPort)
 			}
@@ -1093,7 +1485,9 @@ func (m *Manager) UpdateRule(ctx context.Context, id string, input RuleInput) er
 	m.rulesMu.Unlock()
 
 	if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
-		m.rollback(ctx, backup)
+		if !errors.Is(err, ErrEngineUninstalled) {
+			m.rollback(ctx, backup)
+		}
 		return err
 	}
 	return nil
@@ -1101,12 +1495,26 @@ func (m *Manager) UpdateRule(ctx context.Context, id string, input RuleInput) er
 
 // DeleteRule removes a rule by ID and applies atomically.
 func (m *Manager) DeleteRule(ctx context.Context, id string) error {
+	if m.IsUninstalled() {
+		return ErrEngineUninstalled
+	}
+	unlockPort := m.lockPortCoord()
+	defer unlockPort()
+
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
 	m.sampleAndMergeCounters(ctx)
 
 	m.rulesMu.Lock()
+	if err := m.syncFromDiskLocked(); err != nil {
+		m.rulesMu.Unlock()
+		return fmt.Errorf("读取规则失败: %w", err)
+	}
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
 	backup := copyRules(m.rules)
 	found := false
 	for i, r := range m.rules {
@@ -1124,12 +1532,17 @@ func (m *Manager) DeleteRule(ctx context.Context, id string) error {
 	if err := m.saveRulesLocked(); err != nil {
 		m.rules = backup
 		m.rulesMu.Unlock()
+		if errors.Is(err, ErrEngineUninstalled) {
+			return ErrEngineUninstalled
+		}
 		return fmt.Errorf("保存规则失败: %w", err)
 	}
 	m.rulesMu.Unlock()
 
 	if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
-		m.rollback(ctx, backup)
+		if !errors.Is(err, ErrEngineUninstalled) {
+			m.rollback(ctx, backup)
+		}
 		return err
 	}
 	return nil
@@ -1141,12 +1554,23 @@ func (m *Manager) DeleteRule(ctx context.Context, id string) error {
 //   forward via "paused_<port>" so both new and established TCP/UDP sessions stop immediately.
 // - Enabling refuses with ErrQuotaExceeded if the rule is currently over its monthly quota.
 func (m *Manager) SetRuleEnabled(ctx context.Context, id string, enabled bool) (ForwardRule, error) {
+	if m.IsUninstalled() {
+		return ForwardRule{}, ErrEngineUninstalled
+	}
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
 	m.sampleAndMergeCounters(ctx)
 
 	m.rulesMu.Lock()
+	if err := m.syncFromDiskLocked(); err != nil {
+		m.rulesMu.Unlock()
+		return ForwardRule{}, fmt.Errorf("读取规则失败: %w", err)
+	}
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return ForwardRule{}, ErrEngineUninstalled
+	}
 	backup := copyRules(m.rules)
 	idx := -1
 	for i := range m.rules {
@@ -1189,12 +1613,17 @@ func (m *Manager) SetRuleEnabled(ctx context.Context, id string, enabled bool) (
 	if err := m.saveRulesLocked(); err != nil {
 		m.rules = backup
 		m.rulesMu.Unlock()
+		if errors.Is(err, ErrEngineUninstalled) {
+			return ForwardRule{}, ErrEngineUninstalled
+		}
 		return ForwardRule{}, fmt.Errorf("保存规则失败: %w", err)
 	}
 	m.rulesMu.Unlock()
 
 	if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
-		m.rollback(ctx, backup)
+		if !errors.Is(err, ErrEngineUninstalled) {
+			m.rollback(ctx, backup)
+		}
 		return ForwardRule{}, err
 	}
 	return updated, nil
@@ -1203,12 +1632,23 @@ func (m *Manager) SetRuleEnabled(ctx context.Context, id string, enabled bool) (
 // ResetRuleUsage zeroes a rule's UsedBytes/BytesUp/BytesDown and re-enables quota-suspended forwarding
 // while respecting manual pause state and preserving other rules' counters.
 func (m *Manager) ResetRuleUsage(ctx context.Context, id string) error {
+	if m.IsUninstalled() {
+		return ErrEngineUninstalled
+	}
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
 	m.sampleAndMergeCounters(ctx)
 
 	m.rulesMu.Lock()
+	if err := m.syncFromDiskLocked(); err != nil {
+		m.rulesMu.Unlock()
+		return fmt.Errorf("读取规则失败: %w", err)
+	}
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
 	backup := copyRules(m.rules)
 	found := false
 	for i := range m.rules {
@@ -1232,12 +1672,17 @@ func (m *Manager) ResetRuleUsage(ctx context.Context, id string) error {
 	if err := m.saveRulesLocked(); err != nil {
 		m.rules = backup
 		m.rulesMu.Unlock()
+		if errors.Is(err, ErrEngineUninstalled) {
+			return ErrEngineUninstalled
+		}
 		return fmt.Errorf("保存规则失败: %w", err)
 	}
 	m.rulesMu.Unlock()
 
 	if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
-		m.rollback(ctx, backup)
+		if !errors.Is(err, ErrEngineUninstalled) {
+			m.rollback(ctx, backup)
+		}
 		return err
 	}
 	return nil
@@ -1245,6 +1690,9 @@ func (m *Manager) ResetRuleUsage(ctx context.Context, id string) error {
 
 // UpdateQuota updates QuotaGB for a single rule.
 func (m *Manager) UpdateQuota(ctx context.Context, id string, quotaGB float64) error {
+	if m.IsUninstalled() {
+		return ErrEngineUninstalled
+	}
 	if !validation.ValidateQuotaGB(quotaGB) {
 		return fmt.Errorf("月配额必须为非负数值")
 	}
@@ -1255,6 +1703,14 @@ func (m *Manager) UpdateQuota(ctx context.Context, id string, quotaGB float64) e
 	m.sampleAndMergeCounters(ctx)
 
 	m.rulesMu.Lock()
+	if err := m.syncFromDiskLocked(); err != nil {
+		m.rulesMu.Unlock()
+		return fmt.Errorf("读取规则失败: %w", err)
+	}
+	if m.IsUninstalled() {
+		m.rulesMu.Unlock()
+		return ErrEngineUninstalled
+	}
 	backup := copyRules(m.rules)
 	found := false
 	for i := range m.rules {
@@ -1277,12 +1733,17 @@ func (m *Manager) UpdateQuota(ctx context.Context, id string, quotaGB float64) e
 	if err := m.saveRulesLocked(); err != nil {
 		m.rules = backup
 		m.rulesMu.Unlock()
+		if errors.Is(err, ErrEngineUninstalled) {
+			return ErrEngineUninstalled
+		}
 		return fmt.Errorf("保存规则失败: %w", err)
 	}
 	m.rulesMu.Unlock()
 
 	if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
-		m.rollback(ctx, backup)
+		if !errors.Is(err, ErrEngineUninstalled) {
+			m.rollback(ctx, backup)
+		}
 		return err
 	}
 	return nil
@@ -1296,19 +1757,43 @@ func (m *Manager) rollback(ctx context.Context, backup []ForwardRule) {
 }
 
 func (m *Manager) rollbackWithSnap(ctx context.Context, backup []ForwardRule, prevSnap map[string]RuleCounter) {
+	if m.IsUninstalled() {
+		m.rulesMu.Lock()
+		_ = m.syncFromDiskLocked()
+		m.rulesMu.Unlock()
+		return
+	}
 	m.rulesMu.Lock()
+	if m.IsUninstalled() {
+		_ = m.syncFromDiskLocked()
+		m.rulesMu.Unlock()
+		return
+	}
 	m.rules = backup
 	m.rulesGen++
 	if rulesCommitted, err := m.persistRulesAndSnapLocked(prevSnap); err != nil {
+		if errors.Is(err, ErrEngineUninstalled) {
+			_ = m.syncFromDiskLocked()
+			m.rulesMu.Unlock()
+			return
+		}
 		log.Printf("[nft] 回滚保存 rules.json 与 counter_snap.json 失败 (rulesCommitted=%v): %v", rulesCommitted, err)
 	}
 	m.rulesMu.Unlock()
+	if m.IsUninstalled() {
+		return
+	}
 	if err := m.writeAndLoadNft(ctx, backup); err == nil {
 		m.rulesMu.Lock()
+		if m.IsUninstalled() {
+			_ = m.syncFromDiskLocked()
+			m.rulesMu.Unlock()
+			return
+		}
 		empty := make(map[string]RuleCounter)
 		m.lastCounterSnap = empty
 		m.snapLoaded = true
-		if serr := m.saveCommittedSnapLocked(empty); serr != nil {
+		if serr := m.saveCommittedSnapLocked(empty); serr != nil && !errors.Is(serr, ErrEngineUninstalled) {
 			log.Printf("[nft] 回滚后写入 counter_snap.json 失败: %v", serr)
 		}
 		m.rulesMu.Unlock()
@@ -1331,6 +1816,14 @@ func (m *Manager) ReconcileCycle(ctx context.Context, counterMap map[string]uint
 // 3. Applies nftables changes under applyMu; only emits QuotaAlerts when apply succeeded!
 // 4. Persists rules.json only when dirty (delta > 0 or config changed) and notifies traffic hook.
 func (m *Manager) ReconcileCycleDirectional(ctx context.Context, counterMap map[string]RuleCounter, reachMap map[string]bool, forwardBlocked bool) CycleOutcome {
+	if m.IsUninstalled() {
+		m.rulesMu.Lock()
+		_ = m.syncFromDiskLocked()
+		total := len(m.rules)
+		m.rulesMu.Unlock()
+		return CycleOutcome{TotalRules: total, ApplyErr: ErrEngineUninstalled}
+	}
+
 	// Step 1: Collect unique domains under RLock and resolve concurrently OUTSIDE lock.
 	m.rulesMu.RLock()
 	domainByRuleID := make(map[string]string)
@@ -1350,7 +1843,25 @@ func (m *Manager) ReconcileCycleDirectional(ctx context.Context, counterMap map[
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
+	if m.IsUninstalled() {
+		m.rulesMu.Lock()
+		_ = m.syncFromDiskLocked()
+		total := len(m.rules)
+		m.rulesMu.Unlock()
+		return CycleOutcome{TotalRules: total, ApplyErr: ErrEngineUninstalled}
+	}
+
 	m.rulesMu.Lock()
+	if err := m.syncFromDiskLocked(); err != nil {
+		total := len(m.rules)
+		m.rulesMu.Unlock()
+		return CycleOutcome{TotalRules: total, ApplyErr: err}
+	}
+	if m.IsUninstalled() {
+		total := len(m.rules)
+		m.rulesMu.Unlock()
+		return CycleOutcome{TotalRules: total, ApplyErr: ErrEngineUninstalled}
+	}
 	backup := copyRules(m.rules)
 	prevSnap := cloneCounterMap(m.lastCounterSnap)
 	prevDirty := m.dirty
@@ -1457,6 +1968,12 @@ func (m *Manager) ReconcileCycleDirectional(ctx context.Context, counterMap map[
 		m.rulesGen++
 		rulesCommitted, perr := m.persistRulesAndSnapLocked(counterMap)
 		if perr != nil && !rulesCommitted {
+			if errors.Is(perr, ErrEngineUninstalled) {
+				_ = m.syncFromDiskLocked()
+				m.rulesMu.Unlock()
+				outcome.ApplyErr = ErrEngineUninstalled
+				return outcome
+			}
 			m.rules = backup
 			m.dirty = prevDirty
 			m.rulesGen--
@@ -1467,6 +1984,10 @@ func (m *Manager) ReconcileCycleDirectional(ctx context.Context, counterMap map[
 		m.rulesMu.Unlock()
 
 		if err := m.applyCurrentUnderApplyMu(ctx, false); err != nil {
+			if errors.Is(err, ErrEngineUninstalled) {
+				outcome.ApplyErr = ErrEngineUninstalled
+				return outcome
+			}
 			log.Printf("[nft] 轮询应用规则失败，已回滚: %v", err)
 			m.rollbackWithSnap(ctx, backup, prevSnap)
 			outcome.ApplyErr = err
@@ -1488,6 +2009,11 @@ func (m *Manager) ReconcileCycleDirectional(ctx context.Context, counterMap map[
 		rulesCommitted, perr := m.persistRulesAndSnapLocked(counterMap)
 		if perr != nil {
 			outcome.ApplyErr = perr
+			if errors.Is(perr, ErrEngineUninstalled) {
+				_ = m.syncFromDiskLocked()
+				m.rulesMu.Unlock()
+				return outcome
+			}
 			if !rulesCommitted {
 				// Prepare or rules write failed: roll back in-memory state and suppress hourlyDeltas.
 				m.rules = backup
@@ -1509,6 +2035,12 @@ func (m *Manager) ReconcileCycleDirectional(ctx context.Context, counterMap map[
 		return outcome
 	}
 
+	if m.IsUninstalled() {
+		_ = m.syncFromDiskLocked()
+		m.rulesMu.Unlock()
+		outcome.ApplyErr = ErrEngineUninstalled
+		return outcome
+	}
 	m.lastCounterSnap = cloneCounterMap(counterMap)
 	m.snapLoaded = true
 	m.rulesMu.Unlock()

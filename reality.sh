@@ -36,16 +36,28 @@ _load_common() {
 }
 _load_common
 
-# --- 全局状态 ---
-LOG_FILE="/var/log/reality_install.log"
-BACKUP_ROOT="/var/backups/nft-forward"
-XRAY_BIN="/usr/local/bin/xray"
-XRAY_CONF="/usr/local/etc/xray/config.json"
-XRAY_CLIENT_CONF="/usr/local/etc/xray/reclient.json"
+# --- 全局状态（支持环境变量覆写用于隔离测试） ---
+LOG_FILE="${LOG_FILE:-/var/log/reality_install.log}"
+BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/nft-forward}"
+XRAY_BIN="${XRAY_BIN:-/usr/local/bin/xray}"
+XRAY_CONF="${XRAY_CONF:-/usr/local/etc/xray/config.json}"
+XRAY_CLIENT_CONF="${XRAY_CLIENT_CONF:-/usr/local/etc/xray/reclient.json}"
 
 SERVER_IP=""
 PORT_NUMBER="443"
-SERVER_SNI="www.amazon.com"
+REALITY_DEFAULT_SNI="www.amazon.com"
+REALITY_SNI_CANDIDATES=(
+    "www.amazon.com"
+    "aws.amazon.com"
+    "www.ebay.com"
+    "www.paypal.com"
+    "www.samsung.com"
+    "www.nvidia.com"
+    "www.amd.com"
+    "www.intel.com"
+    "www.bing.com"
+)
+SERVER_SNI="$REALITY_DEFAULT_SNI"
 UUID=""
 SHORT_ID=""
 RE_PRIVATE_KEY=""
@@ -72,8 +84,10 @@ on_interrupt() {
     exit 130
 }
 
-trap cleanup_on_exit EXIT
-trap on_interrupt INT TERM
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    trap cleanup_on_exit EXIT
+    trap on_interrupt INT TERM
+fi
 
 ensure_dependencies() {
     local -a missing=()
@@ -90,6 +104,273 @@ ensure_dependencies() {
         log_info "安装缺失依赖包: ${missing[*]}"
         pkg_install "${missing[@]}"
     fi
+}
+
+# --- SNI 候选选择与可选 HTTPS/TLS 1.3/HTTP/2 兼容性检测 ---
+# 注意：普通 HTTPS 探测仅作为基础兼容性参考，绝不等同于 REALITY 在实际网络环境必然可用。
+# 严格要求：必须由同一次有效 HTTPS 连接同时满足 TLS 1.3、HTTP/2 与证书校验通过，严禁合并不同连接的成功结果。
+check_sni_compatibility() {
+    local domain="$1"
+    local probe_timeout="${SNI_PROBE_TIMEOUT:-5}"
+    local conn_timeout="$probe_timeout"
+    if ! [[ "$probe_timeout" =~ ^[1-9][0-9]*$ ]]; then
+        probe_timeout=5
+        conn_timeout=5
+    fi
+    if (( conn_timeout > 3 )); then
+        conn_timeout=3
+    fi
+
+    if ! validate_domain "$domain"; then
+        log_err "域名格式无效（拒绝纯 IP 或非法域名），跳过检测: ${domain}"
+        return 1
+    fi
+
+    echo ""
+    printf '%b--- 兼容性检测: %s (超时 %ss) ---%b\n' "$CYAN" "$domain" "$probe_timeout" "$PLAIN"
+
+    # 1. DNS 检测（带超时控制，不扫描其他 IP/端口）
+    local dns_ok="false"
+    local dns_ip=""
+    if command_exists getent; then
+        dns_ip="$(timeout "$probe_timeout" getent ahosts "$domain" 2>/dev/null | awk 'NR==1 {print $1; exit}' || true)"
+        [[ -n "$dns_ip" ]] && dns_ok="true"
+    fi
+
+    # 2. 单次主连接同时检测 HTTPS / TLS 1.3 / HTTP/2 / 证书有效性 / 跳转 / 握手耗时
+    local curl_out="" curl_rc=0
+    local http_code="000" http_ver="-" ssl_verify="unknown" appconnect="0" redirect_url="" remote_ip=""
+    local tls13_ok="false" h2_ok="false" cert_ok="false" https_ok="false"
+    local handshake_ms="-"
+    local diag_note=""
+
+    if ! command_exists curl; then
+        log_warn "未安装 curl，无法执行 HTTPS/TLS 兼容性检测"
+        printf '  DNS 解析:  %s\n' "$([[ "$dns_ok" == "true" ]] && echo "通过 (${dns_ip})" || echo "未检测")"
+        printf '  %b[提示]%b 以上仅为常规 HTTPS/TLS 1.3/H2 兼容性参考，不等同于 REALITY 实际可用。\n' "$YELLOW" "$PLAIN"
+        return 1
+    fi
+
+    # 唯一判定连接：严格要求 HTTPS + TLS 1.3 + HTTP/2 + 有效证书（绝不加 -k，绝不加 -L 以保留跳转信息）
+    curl_out="$(curl -sS -o /dev/null --proto '=https' --tlsv1.3 --http2 \
+        --connect-timeout "$conn_timeout" --max-time "$probe_timeout" \
+        -w '%{http_code}|%{http_version}|%{ssl_verify_result}|%{time_appconnect}|%{redirect_url}|%{remote_ip}\n' \
+        "https://${domain}/" 2>/dev/null)" || curl_rc=$?
+
+    IFS='|' read -r http_code http_ver ssl_verify appconnect redirect_url remote_ip <<<"$curl_out"
+    [[ -n "$remote_ip" && "$dns_ok" == "false" ]] && { dns_ok="true"; dns_ip="$remote_ip"; }
+
+    local passed="false"
+    if [[ "$curl_rc" -eq 0 && "$http_code" =~ ^[1-5][0-9]{2}$ ]]; then
+        https_ok="true"
+        tls13_ok="true"
+        if [[ "$http_ver" == "2" || "$http_ver" == "2.0" ]]; then
+            h2_ok="true"
+        fi
+        if [[ "$ssl_verify" == "0" ]]; then
+            cert_ok="true"
+        fi
+        if [[ "$dns_ok" == "true" && "$h2_ok" == "true" && "$cert_ok" == "true" ]]; then
+            passed="true"
+        fi
+    else
+        # 可选辅助诊断（仅用于展示失败原因提示，绝不回写主连接判定变量）
+        local fb_out="" fb_rc=0 fb_code="000" fb_ver="-" fb_verify="unknown" fb_redir="" fb_ip=""
+        fb_out="$(curl -sS -o /dev/null --proto '=https' --http2 \
+            --connect-timeout "$conn_timeout" --max-time "$probe_timeout" \
+            -w '%{http_code}|%{http_version}|%{ssl_verify_result}|%{time_appconnect}|%{redirect_url}|%{remote_ip}\n' \
+            "https://${domain}/" 2>/dev/null)" || fb_rc=$?
+        if [[ -n "$fb_out" ]]; then
+            IFS='|' read -r fb_code fb_ver fb_verify _ fb_redir fb_ip <<<"$fb_out"
+            [[ -n "$fb_ip" && "$dns_ok" == "false" ]] && { dns_ok="true"; dns_ip="$fb_ip"; }
+            diag_note="辅助探测(不参与通过判定): rc=${fb_rc}, HTTP=${fb_code}, ver=${fb_ver}, verify=${fb_verify}"
+            [[ -n "$fb_redir" ]] && diag_note="${diag_note}, redirect=${fb_redir}"
+        fi
+        if [[ "$dns_ok" == "true" ]] && command_exists openssl; then
+            local tls_probe="" diag_tls="" diag_alpn=""
+            tls_probe="$(printf '' | timeout "$probe_timeout" openssl s_client -servername "$domain" -connect "${domain}:443" -tls1_3 -alpn h2 2>/dev/null || true)"
+            if printf '%s' "$tls_probe" | grep -qE 'TLSv1\.3|Protocol[[:space:]]*:[[:space:]]*TLSv1\.3'; then
+                diag_tls="TLSv1.3"
+            fi
+            if printf '%s' "$tls_probe" | grep -qE 'ALPN protocol:[[:space:]]*h2'; then
+                diag_alpn="h2"
+            fi
+            if [[ -n "$diag_tls" || -n "$diag_alpn" ]]; then
+                diag_note="${diag_note:+${diag_note}; }openssl诊断=${diag_tls:-unknown}/${diag_alpn:-unknown}"
+            fi
+        fi
+    fi
+
+    if [[ -n "$appconnect" && "$appconnect" != "0" && "$appconnect" != "0.000000" ]]; then
+        handshake_ms="$(awk -v t="$appconnect" 'BEGIN { printf "%.0f ms", t * 1000 }' 2>/dev/null || printf '%ss' "$appconnect")"
+    fi
+
+    if [[ "$curl_rc" -eq 6 && "$dns_ok" == "false" ]]; then
+        printf '  DNS 解析:   %b失败%b\n' "$RED" "$PLAIN"
+    else
+        printf '  DNS 解析:   %b%s%b%s\n' \
+            "$([[ "$dns_ok" == "true" ]] && printf '%s' "$GREEN" || printf '%s' "$RED")" \
+            "$([[ "$dns_ok" == "true" ]] && echo "正常" || echo "失败")" \
+            "$PLAIN" \
+            "$([[ -n "$dns_ip" ]] && printf ' (%s)' "$dns_ip" || true)"
+    fi
+    printf '  HTTPS 连通: %b%s%b (HTTP %s)\n' \
+        "$([[ "$https_ok" == "true" ]] && printf '%s' "$GREEN" || printf '%s' "$RED")" \
+        "$([[ "$https_ok" == "true" ]] && echo "通过" || echo "失败/超时")" \
+        "$PLAIN" "$http_code"
+    printf '  TLS 1.3:    %b%s%b\n' \
+        "$([[ "$tls13_ok" == "true" ]] && printf '%s' "$GREEN" || printf '%s' "$RED")" \
+        "$([[ "$tls13_ok" == "true" ]] && echo "支持" || echo "未通过（主连接未建立 TLS 1.3）")" \
+        "$PLAIN"
+    printf '  HTTP/2:     %b%s%b\n' \
+        "$([[ "$h2_ok" == "true" ]] && printf '%s' "$GREEN" || printf '%s' "$RED")" \
+        "$([[ "$h2_ok" == "true" ]] && echo "支持" || echo "未通过 (HTTP ${http_ver})")" \
+        "$PLAIN"
+    printf '  证书有效性: %b%s%b\n' \
+        "$([[ "$cert_ok" == "true" ]] && printf '%s' "$GREEN" || printf '%s' "$RED")" \
+        "$([[ "$cert_ok" == "true" ]] && echo "有效 (verify=0)" || echo "无效或未完成校验 (verify=${ssl_verify})")" \
+        "$PLAIN"
+    if [[ -n "$redirect_url" ]]; then
+        printf '  跳转情况:   %b存在跳转%b -> %s\n' "$YELLOW" "$PLAIN" "$redirect_url"
+    else
+        printf '  跳转情况:   无跳转\n'
+    fi
+    printf '  握手耗时:   %s\n' "$handshake_ms"
+    if [[ -n "$diag_note" ]]; then
+        printf '  诊断参考:   %s\n' "$diag_note"
+    fi
+
+    if [[ "$passed" == "true" ]]; then
+        printf '  综合结论:   %bHTTPS 基础兼容性检测通过（同连接同时满足 TLS 1.3 / HTTP/2 / 有效证书）%b\n' "$GREEN" "$PLAIN"
+    else
+        printf '  综合结论:   %b检测未通过（curl_rc=%s；不合并不同探测连接结果）%b\n' "$RED" "$curl_rc" "$PLAIN"
+    fi
+    printf '  %b[提示]%b 以上仅为常规 HTTPS/TLS 1.3/H2 兼容性参考，不等同于 REALITY 实际可用，请以客户端实测为准。\n' "$YELLOW" "$PLAIN"
+
+    [[ "$passed" == "true" ]]
+}
+
+_print_sni_candidates() {
+    echo ""
+    echo "================================================"
+    echo "  选择 Xray REALITY 伪装域名 (SNI)"
+    echo "================================================"
+    local i
+    for ((i = 0; i < ${#REALITY_SNI_CANDIDATES[@]}; i++)); do
+        local d="${REALITY_SNI_CANDIDATES[$i]}"
+        if [[ "$d" == "$REALITY_DEFAULT_SNI" ]]; then
+            printf '  %d. %s (默认)\n' "$((i + 1))" "$d"
+        else
+            printf '  %d. %s\n' "$((i + 1))" "$d"
+        fi
+    done
+    echo "------------------------------------------------"
+    echo "  - 直接回车或等待超时: 使用默认 ${REALITY_DEFAULT_SNI}"
+    echo "  - 输入编号 1-${#REALITY_SNI_CANDIDATES[@]}: 选择对应候选域名"
+    echo "  - 输入自定义域名: 如 example.com"
+    echo "  - 输入 t: 可选兼容性检测（DNS/TLS1.3/H2/证书）"
+    echo "================================================"
+}
+
+select_reality_sni() {
+    local input_timeout="${SNI_INPUT_TIMEOUT:-30}"
+    if ! [[ "$input_timeout" =~ ^[1-9][0-9]*$ ]]; then
+        input_timeout=30
+    fi
+
+    _print_sni_candidates
+
+    while true; do
+        local sni_input=""
+        local read_rc=0
+        printf '%b请选择编号/输入域名/输入 t 检测（回车或等待 %ss 默认 %s）:%b ' \
+            "$YELLOW" "$input_timeout" "$REALITY_DEFAULT_SNI" "$PLAIN"
+        read -r -t "$input_timeout" sni_input || read_rc=$?
+        echo ""
+
+        # 等待超时 (rc > 128) 或 EOF 空输入 -> 使用默认域名
+        if [[ "$read_rc" -gt 128 ]]; then
+            SERVER_SNI="$REALITY_DEFAULT_SNI"
+            log_info "输入超时，使用默认 SNI: ${SERVER_SNI}"
+            break
+        fi
+        if [[ "$read_rc" -ne 0 && -z "$sni_input" ]]; then
+            SERVER_SNI="$REALITY_DEFAULT_SNI"
+            log_info "未读取到输入，使用默认 SNI: ${SERVER_SNI}"
+            break
+        fi
+
+        # 去除首尾空白
+        sni_input="${sni_input#"${sni_input%%[![:space:]]*}"}"
+        sni_input="${sni_input%"${sni_input##*[![:space:]]}"}"
+
+        if [[ -z "$sni_input" ]]; then
+            SERVER_SNI="$REALITY_DEFAULT_SNI"
+            break
+        fi
+
+        # 可选候选域名检测入口
+        if [[ "$sni_input" == "t" || "$sni_input" == "T" ]]; then
+            local probe_choice=""
+            printf '%b输入要检测的编号 [1-%d]、自定义域名，或回车检测全部候选:%b ' \
+                "$YELLOW" "${#REALITY_SNI_CANDIDATES[@]}" "$PLAIN"
+            read -r -t "$input_timeout" probe_choice || true
+            echo ""
+            probe_choice="${probe_choice#"${probe_choice%%[![:space:]]*}"}"
+            probe_choice="${probe_choice%"${probe_choice##*[![:space:]]}"}"
+            if [[ -z "$probe_choice" ]]; then
+                local cand
+                for cand in "${REALITY_SNI_CANDIDATES[@]}"; do
+                    check_sni_compatibility "$cand" || true
+                done
+            elif [[ "$probe_choice" =~ ^[0-9]+$ ]] && (( probe_choice >= 1 && probe_choice <= ${#REALITY_SNI_CANDIDATES[@]} )); then
+                check_sni_compatibility "${REALITY_SNI_CANDIDATES[$((probe_choice - 1))]}" || true
+            elif validate_domain "$probe_choice"; then
+                check_sni_compatibility "$probe_choice" || true
+            else
+                log_warn "检测目标 '${probe_choice}' 无效（请输入 1-${#REALITY_SNI_CANDIDATES[@]} 或合法域名）"
+            fi
+            continue
+        fi
+
+        local chosen=""
+        if [[ "$sni_input" =~ ^[0-9]+$ ]]; then
+            if (( sni_input >= 1 && sni_input <= ${#REALITY_SNI_CANDIDATES[@]} )); then
+                chosen="${REALITY_SNI_CANDIDATES[$((sni_input - 1))]}"
+            else
+                log_warn "编号 '${sni_input}' 超出范围 (1-${#REALITY_SNI_CANDIDATES[@]})，请重新选择"
+                continue
+            fi
+        elif validate_domain "$sni_input"; then
+            chosen="$sni_input"
+        else
+            log_warn "域名格式 '${sni_input}' 无效，请重新输入合法域名或候选编号"
+            continue
+        fi
+
+        # 选中后可选单域名兼容性检测（默认跳过，超时 10s 自动跳过）
+        local run_check=""
+        printf '%b是否对 %s 执行可选兼容性检测? [y/N]（10秒内不输入跳过）:%b ' "$YELLOW" "$chosen" "$PLAIN"
+        read -r -t 10 run_check || true
+        echo ""
+        if [[ "$run_check" == "y" || "$run_check" == "Y" ]]; then
+            if ! check_sni_compatibility "$chosen"; then
+                local reselect=""
+                printf '%b检测未通过，是否重新选择 SNI? [Y/n]:%b ' "$YELLOW" "$PLAIN"
+                read -r -t 15 reselect || true
+                echo ""
+                if [[ "$reselect" != "n" && "$reselect" != "N" ]]; then
+                    continue
+                fi
+                log_warn "已保留未通过检测的 SNI: ${chosen}（请安装后使用客户端实测连通性）"
+            fi
+        fi
+
+        SERVER_SNI="$chosen"
+        break
+    done
+
+    log_ok "使用 SNI: ${SERVER_SNI}"
 }
 
 get_user_input() {
@@ -131,21 +412,9 @@ get_user_input() {
     fi
     log_ok "使用端口: ${PORT_NUMBER}"
 
-    # 2. SNI 域名
-    local sni_input=""
-    printf '%b回车或等待 30 秒使用默认域名 www.amazon.com，或输入自定义 SNI:%b ' "$YELLOW" "$PLAIN"
-    read -r -t 30 sni_input || true
-    echo ""
+    # 2. SNI 域名（默认 www.amazon.com，支持 9 候选编号、自定义输入与可选兼容性检测）
+    select_reality_sni
 
-    if [[ -z "$sni_input" ]]; then
-        SERVER_SNI="www.amazon.com"
-    elif validate_domain "$sni_input"; then
-        SERVER_SNI="$sni_input"
-    else
-        log_warn "域名格式 '${sni_input}' 无效，使用默认域名 www.amazon.com"
-        SERVER_SNI="www.amazon.com"
-    fi
-    log_ok "使用 SNI: ${SERVER_SNI}"
 }
 
 backup_existing_config() {
@@ -241,6 +510,10 @@ generate_keys() {
 
 apply_xray_config_permissions() {
     local target="$1"
+    if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+        chmod 600 "$target"
+        return 0
+    fi
     # 适配 XTLS 官方 systemd unit 的运行用户（默认 nobody），避免 chmod 600 root:root 导致权限拒绝，同时绝不使用 644 全局可读
     local xray_user=""
     if command_exists systemctl; then
@@ -345,9 +618,12 @@ generate_client_config() {
     host_uri="$(format_host_for_uri "$SERVER_IP")"
     local vless_link="vless://${UUID}@${host_uri}:${PORT_NUMBER}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SERVER_SNI}&fp=chrome&pbk=${RE_PUBLIC_KEY}&sid=${SHORT_ID}&spx=&type=tcp#VLESS-${PORT_NUMBER}"
 
+    local client_dir
+    client_dir="$(dirname "$XRAY_CLIENT_CONF")"
+    mkdir -p "$client_dir"
     local tmp_client
-    tmp_client="$(mktemp /usr/local/etc/xray/.reclient.json.XXXXXX)"
-    # 与 web/main.go updateXrayClientLink 契约严格对齐（包含 指纹 / spiderX / Short ID / 公钥 / 地址 / 端口 等全部字段）
+    tmp_client="$(mktemp "${client_dir}/.reclient.json.XXXXXX")"
+    # 与 web/internal/node/local.go UpdateXrayClientLink 契约严格对齐（包含 指纹 / spiderX / Short ID / 公钥 / 地址 / 端口 等全部字段）
     jq -n \
         --arg mode "vless" \
         --arg addr "$SERVER_IP" \
@@ -380,7 +656,9 @@ generate_client_config() {
             "连接链接": $link
         }' > "$tmp_client"
 
-    chown root:root "$tmp_client"
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        chown root:root "$tmp_client"
+    fi
     chmod 600 "$tmp_client"
     mv -f "$tmp_client" "$XRAY_CLIENT_CONF"
 
@@ -415,11 +693,11 @@ main() {
     get_user_input
 
     log_info "正在获取服务器公网 IP..."
-    if ! SERVER_IP="$(get_public_ip)"; then
+    SERVER_IP="$(get_public_ip)" || {
         log_err "无法获取服务器公网 IP，请检查网络连接"
         exit 1
-    fi
-    log_ok "检测到公网 IP: ${SERVER_IP}"
+    }
+    log_ok "服务器公网 IP: ${SERVER_IP}"
 
     install_xray
     generate_keys
@@ -427,4 +705,6 @@ main() {
     generate_client_config
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

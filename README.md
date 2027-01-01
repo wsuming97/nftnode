@@ -37,33 +37,36 @@ curl -fsSL https://raw.githubusercontent.com/wsuming97/nftnode/main/nft-forward.
 
 ### 脚本界面
 
+主菜单（`nft-forward.sh v2.1.0`）：
+
 ```
-################################################
-#    nftables & Realm 端口转发脚本 (v2.0.0)  #
-################################################
- nftables 状态: 运行中
- Realm 状态:    未安装
- 面板 状态:     未安装
+================================================
+   nftables & Realm 端口转发管理 (v2.1.0)
+================================================
+  nftables: 运行中 (规则: 2启用/1禁用)
+  Realm:    运行中 (规则: 1启用/0禁用)
+  Web 面板: 运行中
 ------------------------------------------------
-  1. 安装 / 重置 nftables 转发
-  2. 安装 / 重置 Realm 转发
-  3. 卸载转发配置
+  1. nftables 转发管理
+  2. Realm 转发管理
+  3. 查看全部转发配置
 ------------------------------------------------
   4. 安装 Caddy HTTPS 代理
-  5. 安装 Xray Reality
+  5. 安装 Xray REALITY
   6. 安装 Shadowsocks Rust
-  7. 查看当前转发配置
-  8. 查看已部署节点
+  7. 查看已部署节点
 ------------------------------------------------
-  9. 启动 nftables 转发
-  10. 停止 nftables 转发
-  11. 重载 nftables 转发
-------------------------------------------------
-  12. 更新脚本
-  13. 面板管理
+  8. Web 面板管理
+  9. 更新脚本
   0. 退出脚本
-################################################
+================================================
 ```
+
+- **nftables 转发管理子菜单（1）**：`1. 安装或修复` / `2. 启动转发` / `3. 临时停止转发` / `4. 重载规则` / `5. 查看规则` / `6. 卸载转发` / `0. 返回主菜单`。
+- **Realm 转发管理子菜单（2）**：`1. 安装或修复` / `2. 启动服务` / `3. 停止服务` / `4. 重启服务` / `5. 查看规则` / `6. 卸载服务` / `0. 返回主菜单`。
+  - 注：Realm 的 `systemd` 服务**不支持 `reload`**，配置变更通过 `systemctl restart realm` 重启生效。
+- **双向监听端口冲突保护**：在 Web 面板新增/批量新增/修改 nftables 规则及新增 Realm 规则时均双向校验端口占用并返回 `409 Conflict`；脚本「查看全部转发配置」与安装/修复流程也会检测并提示跨引擎端口冲突。
+- **Xray REALITY SNI 选择**：默认保留 `www.amazon.com`（直接回车或等待 30 秒），提供 9 个候选域名（`www.amazon.com`、`aws.amazon.com`、`www.ebay.com`、`www.paypal.com`、`www.samsung.com`、`www.nvidia.com`、`www.amd.com`、`www.intel.com`、`www.bing.com`）、编号/自定义输入，以及可选 HTTPS/TLS 1.3/HTTP/2/证书有效性/跳转/握手耗时兼容性检测（带超时控制；普通 HTTPS 检测通过不等同于 REALITY 实际可用）。
 
 ### 转发规则示例
 
@@ -197,10 +200,16 @@ table inet nft_forward {
 
 ## 🧹 安全卸载机制
 
-卸载时通过 state 标记文件（`$NFT_DIR/.state-*`）叠加运行时 Docker / WireGuard 活跃检测精确还原配置：
+`nftables` 与 `Realm` 虽共用 `/root/.nft-forward` 数据目录，但**卸载逻辑已彻底分离**，支持单独卸载任意一种引擎，**严禁递归删除共享数据目录**：
+
+- **卸载 nftables**：仅删除 `inet nft_forward` 表（绝不执行 `systemctl stop nftables`）、移除 `/etc/nftables.d/nft-forward.nft` 与独立 sysctl 配置，并写入 `.nft-uninstalled` 标记防止 Web 面板重启后复活规则。默认保留 `rules.json` 等数据；仅在 `[y/N]` 确认后再精确输入 `DELETE` 时，才删除 nftables 专属规则与流量历史文件，**绝不影响 Realm 数据**。
+- **卸载 Realm**：停止/禁用 `realm.service`、移除 `/usr/local/bin/realm` 与 `/etc/realm/config.toml`（仅 `rmdir` 空目录），并写入 `.realm-uninstalled` 标记防止 Web 面板重启后重新生成配置。默认保留 `realm_rules.json`；仅在二次确认输入 `DELETE` 时才删除 Realm 专属规则文件，**绝不影响 nftables 数据**。
+- 卸载时均通过 state 标记文件（`$NFT_DIR/.state-*`）叠加运行时 Docker / WireGuard 活跃检测精确还原配置，且不影响已部署的 Caddy / Xray / Shadowsocks 与 Web 面板：
 
 | 标记文件 | 作用 |
 |---|---|
+| `.nft-uninstalled` | nftables 已卸载标记（Web 面板启动/状态检测据此跳过自动应用规则，重新安装后自动清除） |
+| `.realm-uninstalled` | Realm 已卸载标记（Web 面板启动/写接口据此跳过重新生成 `config.toml`，重新安装后自动清除） |
 | `.state-sysctl-ipv4` | 本项目修改了 `/etc/sysctl.conf` 中的 `ip_forward`（卸载时若检测到 Docker/WireGuard 活跃则跳过还原） |
 | `.state-sysctl-ipv6` | 本项目修改了 `/etc/sysctl.conf` 中的 `ipv6.conf.all.forwarding`（同上安全保护） |
 | `.state-systemd-enabled` | 本项目执行了 `systemctl enable nftables`（卸载仅 `disable`，绝不 `stop` 触发全表清空） |

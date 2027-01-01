@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -296,6 +295,9 @@ func (s *Server) handleChangePassword(c *gin.Context) {
 }
 
 func (s *Server) cachedServiceStatus(ctx context.Context) string {
+	if s.NftMgr != nil && s.NftMgr.IsUninstalled() {
+		return "已卸载"
+	}
 	s.statusMu.Lock()
 	if s.statusCached != "" && time.Now().Before(s.statusExpiresAt) {
 		st := s.statusCached
@@ -304,21 +306,15 @@ func (s *Server) cachedServiceStatus(ctx context.Context) string {
 	}
 	s.statusMu.Unlock()
 
+	// Check project's isolated inet nft_forward table directly so host nftables.service
+	// activity never misreports a stopped/removed project forward table as running.
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	_, err := s.Runner.CombinedOutput(cctx, "systemctl", "is-active", "--quiet", "nftables")
+	_, err := s.Runner.Output(cctx, "nft", "list", "table", "inet", "nft_forward")
 	cancel()
 
 	st := "已停止"
 	if err == nil {
 		st = "运行中"
-	} else {
-		// Fallback: check if nft_forward table is actually loaded in kernel.
-		cctx2, cancel2 := context.WithTimeout(ctx, 3*time.Second)
-		_, err2 := s.Runner.Output(cctx2, "nft", "list", "table", "inet", "nft_forward")
-		cancel2()
-		if err2 == nil {
-			st = "运行中"
-		}
 	}
 
 	s.statusMu.Lock()
@@ -336,33 +332,30 @@ func (s *Server) invalidateStatusCache() {
 }
 
 func (s *Server) handleServiceStart(c *gin.Context) {
+	if s.NftMgr != nil && s.NftMgr.IsUninstalled() {
+		c.JSON(http.StatusConflict, gin.H{"error": nft.ErrEngineUninstalled.Error()})
+		return
+	}
 	if err := s.NftMgr.ApplyCurrent(c.Request.Context()); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
-	}
-	// Do NOT run `systemctl start nftables` if it's already active, preventing double reload.
-	cctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
-	_, activeErr := s.Runner.CombinedOutput(cctx, "systemctl", "is-active", "--quiet", "nftables")
-	cancel()
-	if activeErr != nil {
-		sctx, scancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
-		out, err := s.Runner.CombinedOutput(sctx, "systemctl", "start", "nftables")
-		scancel()
-		if err != nil {
-			log.Printf("[service] systemctl start nftables 提示: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
 	}
 	s.invalidateStatusCache()
 	c.JSON(http.StatusOK, gin.H{"message": "nftables 已启动"})
 }
 
 func (s *Server) handleServiceStop(c *gin.Context) {
+	if s.NftMgr != nil && s.NftMgr.IsUninstalled() {
+		c.JSON(http.StatusConflict, gin.H{"error": nft.ErrEngineUninstalled.Error()})
+		return
+	}
 	_ = s.NftMgr.FlushCounters(c.Request.Context())
 	cctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
-	if _, err := s.Runner.CombinedOutput(cctx, "nft", "delete", "table", "inet", "nft_forward"); err != nil {
-		// Fallback to systemctl stop nftables if table didn't exist or command failed.
-		if _, err2 := s.Runner.CombinedOutput(cctx, "systemctl", "stop", "nftables"); err2 != nil {
+	// Check whether our isolated table exists first; NEVER fall back to `systemctl stop nftables`
+	// because that flushes host firewall tables (Docker/WireGuard/etc.).
+	if _, listErr := s.Runner.Output(cctx, "nft", "list", "table", "inet", "nft_forward"); listErr == nil {
+		if _, err := s.Runner.CombinedOutput(cctx, "nft", "delete", "table", "inet", "nft_forward"); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "停止失败"})
 			return
 		}
@@ -373,6 +366,10 @@ func (s *Server) handleServiceStop(c *gin.Context) {
 }
 
 func (s *Server) handleServiceRestart(c *gin.Context) {
+	if s.NftMgr != nil && s.NftMgr.IsUninstalled() {
+		c.JSON(http.StatusConflict, gin.H{"error": nft.ErrEngineUninstalled.Error()})
+		return
+	}
 	// Single atomic apply via nft -f — eliminates the destructive double reload via `systemctl restart nftables`.
 	if err := s.NftMgr.ApplyCurrent(c.Request.Context()); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

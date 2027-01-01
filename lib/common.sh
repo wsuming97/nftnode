@@ -88,6 +88,7 @@ cleanup_temp_dirs() {
             rm -rf -- "$d"
         fi
     done
+    return 0
 }
 
 make_temp_dir() {
@@ -273,7 +274,7 @@ github_latest_tag() {
 # --- 输入与网络校验（绝不在校验函数中 exit，仅 return 0/1）---
 validate_port() {
     local port="${1:-}"
-    [[ "$port" =~ ^[1-9][0-9]*$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
+    [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
 }
 
 validate_ipv4() {
@@ -294,7 +295,10 @@ validate_ipv6() {
 validate_domain() {
     local domain="${1:-}"
     [[ -n "$domain" && ${#domain} -le 253 ]] || return 1
-    [[ "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]
+    validate_ipv4 "$domain" && return 1
+    [[ "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]] || return 1
+    # Reject all-numeric TLDs (e.g. IPv4-like strings such as 999.999.999.999 or 1.2.3.4)
+    [[ "${domain##*.}" =~ [a-zA-Z] ]]
 }
 
 validate_address() {

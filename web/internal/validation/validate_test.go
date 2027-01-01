@@ -139,3 +139,44 @@ func TestNormalizeGroup(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizePortAndPortsEqual(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"1", "1"},
+		{"80", "80"},
+		{"8080", "8080"},
+		{"08080", "8080"},
+		{"000443", "443"},
+		{"65535", "65535"},
+	}
+	for _, tc := range valid {
+		got, ok := NormalizePort(tc.in)
+		if !ok || got != tc.want {
+			t.Errorf("NormalizePort(%q) = (%q, %v), want (%q, true)", tc.in, got, ok, tc.want)
+		}
+		if !ValidatePort(tc.in) {
+			t.Errorf("ValidatePort(%q) = false, want true", tc.in)
+		}
+	}
+	invalid := []string{"", "0", "000", "65536", "-1", "+8080", " 8080", "8080 ", "80a", "12.3"}
+	for _, in := range invalid {
+		if got, ok := NormalizePort(in); ok {
+			t.Errorf("NormalizePort(%q) unexpectedly succeeded with %q", in, got)
+		}
+		if ValidatePort(in) {
+			t.Errorf("ValidatePort(%q) unexpectedly returned true", in)
+		}
+	}
+	if !PortsEqual("8080", "08080") {
+		t.Error("expected PortsEqual(8080, 08080) = true")
+	}
+	if PortsEqual("8080", "8081") {
+		t.Error("expected PortsEqual(8080, 8081) = false")
+	}
+	if PortsEqual("8080", "+8080") {
+		t.Error("expected PortsEqual(8080, +8080) = false")
+	}
+}

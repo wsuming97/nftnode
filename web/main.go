@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -50,6 +51,33 @@ var templatesFS embed.FS
 var staticFS embed.FS
 
 const defaultConfigPath = "./config.toml"
+
+func startupApplyEngines(ctx context.Context, nftMgr *nft.Manager, realmMgr *realm.Manager) {
+	// 共享端口协调锁 + 双向监听端口冲突校验（严格外层锁序，杜绝死锁与并发重复占用）
+	portMu := &sync.Mutex{}
+	nftMgr.SetPortCoordLock(portMu)
+	realmMgr.SetPortCoordLock(portMu)
+	nftMgr.SetExternalPortChecker(realmMgr.HasListenPort)
+
+	if realmMgr.IsUninstalled() {
+		log.Printf("[Realm] 检测到 Realm 已卸载标记 (.realm-uninstalled)，启动时跳过生成配置（保留规则数据）")
+	} else if realmMgr.Count() > 0 {
+		if err := realmMgr.GenerateConfig(); err != nil {
+			log.Printf("启动时生成 Realm 配置失败: %v", err)
+		} else {
+			log.Printf("启动时已加载 %d 条 Realm 规则", realmMgr.Count())
+		}
+	}
+
+	if nftMgr.IsUninstalled() {
+		log.Printf("[nft] 检测到 nftables 已卸载标记 (.nft-uninstalled)，启动时跳过自动应用规则（保留规则数据）")
+	} else if err := nftMgr.ApplyCurrent(ctx); err != nil {
+		log.Printf("启动时应用规则失败（可能首次安装未配置）: %v", err)
+	} else {
+		total, _, _, _ := nftMgr.Stats()
+		log.Printf("启动时已重新应用 %d 条规则", total)
+	}
+}
 
 func buildHTTPSRedirectHandler(httpsPort int) http.Handler {
 	portStr := strconv.Itoa(httpsPort)
@@ -96,20 +124,9 @@ func main() {
 	realmMgr := realm.NewManager(snap.Realm.ConfigPath, snap.Realm.RulesPath, runner)
 	if err := realmMgr.Load(); err != nil {
 		log.Printf("加载 Realm 规则失败: %v", err)
-	} else if realmMgr.Count() > 0 {
-		if err := realmMgr.GenerateConfig(); err != nil {
-			log.Printf("启动时生成 Realm 配置失败: %v", err)
-		} else {
-			log.Printf("启动时已加载 %d 条 Realm 规则", realmMgr.Count())
-		}
 	}
 
-	if err := nftMgr.ApplyCurrent(ctx); err != nil {
-		log.Printf("启动时应用规则失败（可能首次安装未配置）: %v", err)
-	} else {
-		total, _, _, _ := nftMgr.Stats()
-		log.Printf("启动时已重新应用 %d 条规则", total)
-	}
+	startupApplyEngines(ctx, nftMgr, realmMgr)
 
 	sharedTransport := node.NewSharedTransport(cfgMgr.AllowPrivateNodes)
 	tg := notify.NewTelegram(cfgMgr.TelegramSnapshot, &http.Client{Timeout: 8 * time.Second})
@@ -198,7 +215,7 @@ func main() {
 		if redirectSrv != nil {
 			_ = redirectSrv.Shutdown(shutCtx)
 		}
-		if err := nftMgr.FlushCounters(shutCtx); err != nil {
+		if err := nftMgr.FlushCounters(shutCtx); err != nil && !errors.Is(err, nft.ErrEngineUninstalled) {
 			log.Printf("退出前结算流量失败: %v", err)
 		}
 	}()
